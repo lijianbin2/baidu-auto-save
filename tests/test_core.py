@@ -108,6 +108,74 @@ def test_async_rename_wait_and_timeout():
     assert ready2 == set() and renamed2 == []
 
 
+def test_wait_for_items_parallel_dirs():
+    account = Baidu()
+    account._prefetch_workers = 2
+    tree = Tree()
+    tree.create_node("root", "root", data={"is_dir": True})
+    for directory in ("a", "b"):
+        tree.create_node(
+            directory, directory, parent="root",
+            data={"file_name": f"{directory}.mkv", "file_name_re": f"{directory}.mkv",
+                  "path": f"/test/{directory}/{directory}.mkv", "is_dir": False},
+        )
+    account.ls_dir = lambda rel: {"ok": True, "list": [item(rel.rsplit("/", 1)[-1] + ".mkv", rel)]}
+    try:
+        ready = account.wait_for_items(tree, timeout=5)
+        assert ready == {("/test/a", "a.mkv"), ("/test/b", "b.mkv")}, ready
+    finally:
+        if account._executor is not None:
+            account._executor.shutdown(wait=True)
+
+
+def test_wait_for_items_respects_deadline():
+    account = Baidu()
+    account._prefetch_workers = 1
+    tree = Tree()
+    tree.create_node("root", "root", data={"is_dir": True})
+    for directory in ("a", "b", "c", "d"):
+        tree.create_node(
+            directory, directory, parent="root",
+            data={"file_name": f"{directory}.mkv", "file_name_re": f"{directory}.mkv",
+                  "path": f"/test/{directory}/{directory}.mkv", "is_dir": False},
+        )
+
+    def slow_ls(rel):
+        time.sleep(0.8)
+        return {"ok": True, "list": [item(rel.rsplit("/", 1)[-1] + ".mkv", rel)]}
+
+    account.ls_dir = slow_ls
+    old_sleep = B.time.sleep
+    B.time.sleep = time.sleep
+    try:
+        started = time.monotonic()
+        account.wait_for_items(tree, timeout=1)
+        assert time.monotonic() - started < 2.0
+    finally:
+        B.time.sleep = old_sleep
+        if account._executor is not None:
+            account._executor.shutdown(wait=True)
+
+
+def test_wait_for_items_single_dir_respects_deadline():
+    account = account_without_threads()
+    tree = Tree()
+    tree.create_node("root", "root", data={"is_dir": True})
+    tree.create_node(
+        "a", "a", parent="root",
+        data={"file_name": "a.mkv", "file_name_re": "a.mkv", "path": "/test/a/a.mkv", "is_dir": False},
+    )
+    account.ls_dir = lambda rel: (time.sleep(0.8), {"ok": True, "list": [item("a.mkv", "1")]})[1]
+    old_sleep = B.time.sleep
+    B.time.sleep = time.sleep
+    try:
+        started = time.monotonic()
+        account.wait_for_items(tree, timeout=0.2)
+        assert time.monotonic() - started < 0.6
+    finally:
+        B.time.sleep = old_sleep
+
+
 def test_ban_retention_and_cache_invalidation():
     account = account_without_threads()
     task = {
@@ -188,15 +256,98 @@ def test_duplicate_url_merge_and_bdpan_flags():
         account._run(["whoami", "--json"])
         assert run_mock.call_args.args[0][1] == "--no-check-update"
 
+    failed = types.SimpleNamespace(stdout='{"error":"disk full"}', stderr="", returncode=1)
+    with patch.object(B.subprocess, "run", return_value=failed):
+        assert account._run(["ls", ".", "--json"])["_ok"] is False
+        assert account.ls_dir(".")["ok"] is False
+        assert account.transfer_select("https://pan.baidu.com/s/x", ["1"])["ok"] is False
+    print("bdpan exit status OK")
+
+
+def test_large_share_pagination_and_empty_page_guard():
+    account = account_without_threads()
+
+    def list_page(share_url, pwd="", source_dir="", page=1, page_size=100):
+        return {"ok": True, "list": [item(f"p{page}", str(page))], "has_more": page < 52, "raw": {}}
+
+    account.list_share = list_page
+    result = account.list_share_all("https://pan.baidu.com/s/large", "")
+    assert result["ok"] and len(result["list"]) == 52
+
+    def empty_page(share_url, pwd="", source_dir="", page=1, page_size=100):
+        if page == 1:
+            return {"ok": True, "list": [item("p1", "1")], "has_more": True, "raw": {}}
+        return {"ok": True, "list": [], "has_more": True, "raw": {}}
+
+    account.list_share = empty_page
+    broken = account.list_share_all("https://pan.baidu.com/s/broken", "")
+    assert broken["ok"] is False and broken["has_more"] is True
+
+    account2 = account_without_threads()
+    account2.list_share_all = lambda *args, **kwargs: {
+        "ok": False, "list": [], "has_more": True, "raw": {}, "err": "分页异常"
+    }
+    task = {"taskname": "T", "shareurl": "https://pan.baidu.com/s/broken", "savepath": "/test"}
+    assert account2.do_save_task(task) is None
+    assert "shareurl_ban" not in task
+
+
+def test_resave_requires_successful_clear():
+    account = account_without_threads()
+    account.list_share_all = lambda *args, **kwargs: {
+        "ok": True, "list": [item("sub", "d1", True), item("older.mkv", "f2")], "has_more": False, "raw": {}
+    }
+    account.ls_dir = lambda rel: {
+        "ok": True,
+        "list": [item("sub", "d1", True)] if rel == "test" else [item("old.mkv", "f1")],
+    }
+    account.delete_paths = lambda paths: {"code": 1, "message": "delete failed"}
+    transfers = []
+    account.transfer_select = lambda *args, **kwargs: (transfers.append(args), {"ok": True})[1]
+    tree = account.dir_check_and_save(
+        {"taskname": "T", "savepath": "/test", "pattern": "", "replace": "",
+         "update_subdir": "sub", "update_subdir_resave_mode": True, "startfid": "d1"},
+        "https://pan.baidu.com/s/x", "", "", "",
+    )
+    assert tree.size(1) == 0
+    assert transfers == []
+
+
+def test_telegram_proxy_does_not_mutate_config():
+    import notify
+    notify.push_config.update({
+        "TG_BOT_TOKEN": "token", "TG_USER_ID": "user",
+        "TG_PROXY_HOST": "127.0.0.1", "TG_PROXY_PORT": "8080", "TG_PROXY_AUTH": "",
+    })
+
+    class Resp:
+        def json(self):
+            return {"ok": True}
+
+    with patch.object(notify.requests, "post", return_value=Resp()) as post:
+        notify.telegram_bot("t", "c")
+        assert post.call_args.kwargs["proxies"]["http"] == "http://127.0.0.1:8080"
+        assert notify.push_config["TG_PROXY_HOST"] == "127.0.0.1"
+        notify.push_config["TG_PROXY_AUTH"] = "u:p"
+        notify.telegram_bot("t", "c")
+        assert post.call_args.kwargs["proxies"]["http"] == "http://u:p@127.0.0.1:8080"
+        assert notify.push_config["TG_PROXY_HOST"] == "127.0.0.1"
+
 
 if __name__ == "__main__":
     for fn in (
         test_magic_rename,
         test_transfer_only_records_successes,
         test_async_rename_wait_and_timeout,
+        test_wait_for_items_parallel_dirs,
+        test_wait_for_items_respects_deadline,
+        test_wait_for_items_single_dir_respects_deadline,
         test_ban_retention_and_cache_invalidation,
         test_sequential_tasks_do_not_duplicate_transfer,
         test_duplicate_url_merge_and_bdpan_flags,
+        test_large_share_pagination_and_empty_page_guard,
+        test_resave_requires_successful_clear,
+        test_telegram_proxy_does_not_mutate_config,
     ):
         fn()
         print(fn.__name__, "OK")

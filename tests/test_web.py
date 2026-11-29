@@ -49,6 +49,37 @@ def test_web_merge_and_title_fast_path():
     assert title == "Folder"
 
 
+def test_custom_cron_roundtrip():
+    for raw in ("0 8,18,20 * * *", "0 8 */2 * 5"):
+        schedule = R.parse_crontab(raw)
+        assert schedule == {"mode": "custom", "raw": raw}, schedule
+        assert R.build_crontab(schedule) == (raw, "")
+    cron, err = R.build_crontab({"mode": "custom", "raw": "not a cron"})
+    assert not cron and err
+
+
+def test_share_browse_skips_regex_preview_unless_requested():
+    R.config_data = {"webui": {"username": "admin", "password": "pw"}}
+    token = R.get_login_token()
+    client = R.app.test_client()
+
+    class FakeBaidu:
+        @staticmethod
+        def extract_share(url, pwd=""):
+            return url, pwd, ""
+
+        def list_share_all(self, url, pwd, source_dir):
+            return {"ok": True, "list": [{"file_name": "a.mkv", "dir": False, "fsid": "1", "path": "a.mkv"}], "raw": {}}
+
+    payload = {"shareurl": "https://pan.baidu.com/s/x", "task": {"savepath": "/a"}, "need_title": False}
+    with patch.object(R, "Baidu", FakeBaidu), patch.object(R, "preview_regex") as preview:
+        assert client.post(f"/get_share_detail?token={token}", json=payload).status_code == 200
+        preview.assert_not_called()
+        payload["preview_regex"] = True
+        assert client.post(f"/get_share_detail?token={token}", json=payload).status_code == 200
+        preview.assert_called_once()
+
+
 def test_request_validation_update_and_restore():
     with tempfile.TemporaryDirectory() as td:
         cfg_path = os.path.join(td, "config.json")
@@ -73,11 +104,25 @@ def test_request_validation_update_and_restore():
         before = open(cfg_path, encoding="utf-8").read()
         assert client.post(f"/update?token={token}", json={"crontab": "not a cron"}).status_code == 400
         assert open(cfg_path, encoding="utf-8").read() == before
+        assert R.config_data["crontab"] == "0 */4 * * *"
+        with patch.object(R.Config, "write_json", side_effect=OSError("write failed")):
+            assert client.post(f"/update?token={token}", json={"push_config": {"NEW": "rejected"}}).status_code == 500
+        assert "NEW" not in R.config_data.get("push_config", {})
+        assert open(cfg_path, encoding="utf-8").read() == before
         assert client.post(
             "/api/add_task?token=" + token,
             json={"taskname": 1, "shareurl": "x", "savepath": "/x"},
         ).status_code == 400
         assert client.post("/run_script_now?token=" + token, json={"tasklist": "bad"}).status_code == 400
+        assert client.post("/test_push?token=" + token, json=[]).status_code == 400
+        assert client.post("/delete_file?token=" + token, json=[]).status_code == 400
+        assert client.post("/rename_file?token=" + token, json=[]).status_code == 400
+        run_id = R._run_start("manual", "guard-test")
+        try:
+            assert client.post("/delete_file?token=" + token, json={"path": "/a"}).status_code == 409
+            assert client.post("/rename_file?token=" + token, json={"path": "/a", "file_name": "b"}).status_code == 409
+        finally:
+            R._run_end(run_id)
 
         with patch.object(R, "reload_tasks", return_value=True), patch.object(R, "_fire_cloud_backup"):
             resp = client.post(f"/update?token={token}", json={
@@ -131,6 +176,25 @@ def test_manual_timeout_cleans_state():
         assert R._run_snapshot()["running"] is False
 
 
+def test_scheduled_paths_with_spaces_and_timeout():
+    with tempfile.TemporaryDirectory(prefix="dsh path ") as td:
+        script = os.path.join(td, "scheduled task.py")
+        cfg = os.path.join(td, "config file.json")
+        marker = os.path.join(td, "marker.txt")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(f"import time\nopen({marker!r}, 'w').write('ok')\nprint('scheduled', flush=True)\ntime.sleep(10)\n")
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump({"webui": {"username": "admin", "password": "pw"}, "tasklist": [], "crontab": "0 */4 * * *"}, f)
+        R.PYTHON_PATH = sys.executable
+        R.TASK_TIMEOUT = 1
+        with patch.object(R, "do_cloud_backup", return_value=(True, "stub")):
+            started = time.time()
+            R.run_python(script, cfg)
+            assert time.time() - started < 5
+        assert os.path.exists(marker)
+        assert R._run_snapshot()["running"] is False
+
+
 def test_manual_disconnect_kills_child():
     with tempfile.TemporaryDirectory() as td:
         script = os.path.join(td, "sleep.py")
@@ -173,8 +237,11 @@ if __name__ == "__main__":
     for fn in (
         test_run_generation_and_config_fail_closed,
         test_web_merge_and_title_fast_path,
+        test_custom_cron_roundtrip,
+        test_share_browse_skips_regex_preview_unless_requested,
         test_request_validation_update_and_restore,
         test_manual_timeout_cleans_state,
+        test_scheduled_paths_with_spaces_and_timeout,
         test_manual_disconnect_kills_child,
         test_pushplus_timeout,
     ):

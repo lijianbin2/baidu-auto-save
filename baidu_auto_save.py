@@ -19,7 +19,7 @@ import shutil
 import urllib.parse
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 
 _WRITE_LOCK = threading.Lock()
 from datetime import datetime
@@ -515,8 +515,11 @@ class Baidu:
                 return {"_ok": p.returncode == 0, "_raw": out, "_err": err, "_code": p.returncode}
         if not isinstance(data, dict):
             data = {"_list": data}
-        data["_ok"] = True
+        data["_ok"] = p.returncode == 0
         data["_code"] = p.returncode
+        if not data["_ok"]:
+            detail = data.get("error") or data.get("message") or data.get("msg") or err
+            data["_err"] = str(detail or f"bdpan 退出码={p.returncode}")[:300]
         if data.get("errno") is None and data.get("code") not in (None, 0):
             data["errno"] = data.get("code")
         return data
@@ -893,18 +896,32 @@ class Baidu:
         all_items = []
         first_raw = None
         page = 1
+        last_page_token = None
         while True:
             r = self.list_share(share_url, pwd, source_dir, page, 100)
             if not r["ok"]:
                 return r
             if first_raw is None:
                 first_raw = r.get("raw")
-            all_items.extend(r["list"])
-            if not r["has_more"] or not r["list"]:
+            items = r["list"]
+            if not items:
+                if r["has_more"]:
+                    return {"ok": False, "list": [], "has_more": True, "raw": r.get("raw"),
+                            "err": "分享列表分页异常：has_more=true 但本页为空，请稍后重试"}
+                break
+            token = (
+                len(items),
+                items[0].get("fsid"), items[0].get("file_name"),
+                items[-1].get("fsid"), items[-1].get("file_name"),
+            )
+            if r["has_more"] and token == last_page_token:
+                return {"ok": False, "list": [], "has_more": True, "raw": r.get("raw"),
+                        "err": "分享列表分页没有推进，请稍后重试"}
+            last_page_token = token
+            all_items.extend(items)
+            if not r["has_more"]:
                 break
             page += 1
-            if page > 50:
-                break
         result = {"ok": True, "list": all_items, "has_more": False, "raw": first_raw}
         self._share_cache[key] = result
         return result
@@ -1120,6 +1137,10 @@ class Baidu:
         if not rs["ok"]:
             raw = json.dumps(rs.get("raw", {}), ensure_ascii=False)
             detail = self.err_text(rs.get("raw"))
+            if rs.get("has_more") and rs.get("err"):
+                # 分页异常是暂时性问题，不能把分享链接拉黑 12 小时
+                print(f"跳过任务：分享列表分页异常 {rs['err']}")
+                return tree
             if self._looks_like_auth_error(detail) or self._looks_like_auth_error(raw):
                 # 授权失效时所有任务都会失败，不能逐个拉黑；直接中断整次运行
                 global AUTH_REQUIRED
@@ -1238,8 +1259,18 @@ class Baidu:
                         print(f"🗑️ 重存模式：清空后重转 {savepath_rel}/{share_file['file_name']}")
                         sub_rel = f"{savepath_rel}/{share_file['file_name']}".strip("/")
                         sub_ls = self.ls_dir(sub_rel)
-                        if sub_ls["ok"] and sub_ls["list"]:
-                            self.delete_paths([f"{sub_rel}/{x['file_name']}" for x in sub_ls["list"]])
+                        if not sub_ls.get("ok"):
+                            print(f"⚠️ 重存目录 {sub_rel} 列表失败，本次跳过")
+                            if share_file.get("fsid") == task.get("startfid", ""):
+                                break
+                            continue
+                        if sub_ls["list"]:
+                            deleted = self.delete_paths([f"{sub_rel}/{x['file_name']}" for x in sub_ls["list"]])
+                            if deleted.get("code") != 0:
+                                print(f"⚠️ 重存目录 {sub_rel} 清空失败，本次跳过：{deleted.get('message')}")
+                                if share_file.get("fsid") == task.get("startfid", ""):
+                                    break
+                                continue
                         share_file["file_name_re"] = share_file["file_name"]
                         need_save_list.append(share_file)
                     else:
@@ -1375,13 +1406,37 @@ class Baidu:
                 timeout = int(os.environ.get("RENAME_WAIT_SECONDS", "120"))
             except Exception:
                 timeout = 120
-        timeout = max(0, int(timeout))
+        timeout = max(0.0, float(timeout))
         deadline = time.time() + timeout
         ready = set()
         while groups and time.time() < deadline:
-            for save_dir in list(groups):
-                rd = self.ls_dir(save_dir)
-                if not rd.get("ok"):
+            dirs = list(groups)
+            pool = self._pool()
+            temp_pool = None
+            if pool is None:
+                # 即使关闭了预取并发，也用单 worker 保证等待预算；取消排队任务即可
+                temp_pool = ThreadPoolExecutor(max_workers=1)
+                pool = temp_pool
+            try:
+                futures = {save_dir: pool.submit(self.ls_dir, save_dir) for save_dir in dirs}
+                done, _pending = futures_wait(
+                    list(futures.values()),
+                    timeout=max(0, deadline - time.time()),
+                )
+                listings = []
+                for save_dir, future in futures.items():
+                    if future not in done:
+                        future.cancel()
+                        continue
+                    try:
+                        listings.append((save_dir, future.result()))
+                    except Exception:
+                        listings.append((save_dir, None))
+            finally:
+                if temp_pool is not None:
+                    temp_pool.shutdown(wait=False, cancel_futures=True)
+            for save_dir, rd in listings:
+                if not isinstance(rd, dict) or not rd.get("ok"):
                     continue
                 names = {x.get("file_name") for x in rd.get("list", [])}
                 self._ls_cache[save_dir] = rd.get("list", [])
@@ -1392,7 +1447,9 @@ class Baidu:
                 if not groups[save_dir]:
                     groups.pop(save_dir, None)
             if groups:
-                time.sleep(3)
+                remaining = deadline - time.time()
+                if remaining > 0:
+                    time.sleep(min(3, remaining))
         return ready
 
     def do_rename(self, tree, node_id=None, ready=None):
@@ -1601,6 +1658,7 @@ def merge_task_ban_flags(disk_tasks, run_tasks):
 def main():
     global CONFIG_DATA, AUTH_REQUIRED
     AUTH_REQUIRED = False
+    NOTIFYS.clear()
     start_time = datetime.now()
     print("===============程序开始===============")
     print(f"⏰ 执行时间: {start_time.strftime('%Y-%m-%d %H:%M:%S')}")

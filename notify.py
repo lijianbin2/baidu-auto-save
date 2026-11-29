@@ -611,20 +611,14 @@ def telegram_bot(title: str, content: str) -> None:
     }
     proxies = None
     if push_config.get("TG_PROXY_HOST") and push_config.get("TG_PROXY_PORT"):
-        if push_config.get("TG_PROXY_AUTH") is not None and "@" not in push_config.get(
-            "TG_PROXY_HOST"
-        ):
-            push_config["TG_PROXY_HOST"] = (
-                push_config.get("TG_PROXY_AUTH")
-                + "@"
-                + push_config.get("TG_PROXY_HOST")
-            )
-        proxyStr = "http://{}:{}".format(
-            push_config.get("TG_PROXY_HOST"), push_config.get("TG_PROXY_PORT")
-        )
+        proxy_host = str(push_config.get("TG_PROXY_HOST")).strip()
+        proxy_auth = str(push_config.get("TG_PROXY_AUTH") or "").strip()
+        if proxy_auth and "@" not in proxy_host:
+            proxy_host = f"{proxy_auth}@{proxy_host}"
+        proxyStr = f"http://{proxy_host}:{push_config.get('TG_PROXY_PORT')}"
         proxies = {"http": proxyStr, "https": proxyStr}
     response = requests.post(
-        url=url, headers=headers, params=payload, proxies=proxies
+        url=url, headers=headers, params=payload, proxies=proxies, timeout=20
     ).json()
 
     if response["ok"]:

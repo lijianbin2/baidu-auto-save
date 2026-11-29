@@ -114,7 +114,12 @@
                   <input type="number" min="1" max="30" v-model.number="formData.schedule.every" class="form-control d-inline-block" style="width:90px" :disabled="formData.schedule.mode!=='days'">
                   <span class="mr-2">天</span>
                   <input type="time" v-model="formData.schedule.at" class="form-control d-inline-block" style="width:130px" :disabled="formData.schedule.mode!=='days'">
-                  <span>执行</span>
+                  <span class="mr-3">执行</span>
+                  <div class="form-check form-check-inline">
+                    <input type="radio" id="schedC" value="custom" v-model="formData.schedule.mode" class="form-check-input" @change="fixScheduleRange">
+                    <label class="form-check-label mr-2" for="schedC">自定义</label>
+                  </div>
+                  <input v-if="formData.schedule.mode==='custom'" type="text" v-model="formData.schedule.raw" class="form-control" style="width:260px" placeholder="例如：0 8,18,20 * * *">
                 </div>
               </div>
             </div>
@@ -362,8 +367,8 @@
           </div>
 
           <div class="bottom-buttons">
-            <button class="btn btn-success" data-toggle="tooltip" data-placement="top" :title="runState.running ? '任务运行中，稍后再保存' : '保存 CTRL+S'" :disabled="runState.running"><i class="bi bi-floppy2-fill"></i></button>
-            <button type="button" class="btn btn-primary" data-toggle="tooltip" data-placement="top" :title="runState.running ? '正在运行…' : '运行 CTRL+R'" :disabled="runState.running" @click="runScriptNow()"><i class="bi" :class="runState.running ? 'bi-hourglass-split' : 'bi-play-fill'"></i></button>
+            <button class="btn btn-success" data-toggle="tooltip" data-placement="top" :title="saving ? '保存中…' : (runState.running ? '任务运行中，稍后再保存' : '保存 CTRL+S')" :disabled="runState.running || saving"><i class="bi" :class="saving ? 'bi-hourglass-split' : 'bi-floppy2-fill'"></i></button>
+            <button type="button" class="btn btn-primary" data-toggle="tooltip" data-placement="top" :title="saving ? '保存中…' : (runState.running ? '正在运行…' : '运行 CTRL+R')" :disabled="runState.running || saving" @click="runScriptNow()"><i class="bi" :class="runState.running ? 'bi-hourglass-split' : 'bi-play-fill'"></i></button>
             <button type="button" class="btn btn-info" data-toggle="tooltip" data-placement="top" title="单击回顶，双击到底" @click="scrollToX(0)" @dblclick="scrollToX()"><i class="bi bi-chevron-bar-up"></i></button>
           </div>
         </form>
@@ -547,6 +552,7 @@
           origin_savepath: "",
         },
         configModified: false,
+        saving: false,
         syncingBan: false,
         runState: { running: false, kind: "", task: "", elapsed: 0 },
         checkingUrls: {},
@@ -655,6 +661,8 @@
                 var cm;
                 if (config_data.crontab && (cm = config_data.crontab.match(/^0 \*\/(\d+) \* \* \*$/))) {
                   var cn = parseInt(cm[1]); if (cn >= 1 && cn <= 24) config_data.schedule.every = cn;
+                } else if (config_data.crontab) {
+                  config_data.schedule = {mode:'custom', raw:config_data.crontab};
                 }
               }
               if (!config_data.cloud_backup || typeof config_data.cloud_backup !== 'object') config_data.cloud_backup = {};
@@ -687,26 +695,31 @@
             return e.returnValue;
           }
         },
-        saveConfig() {
+        saveConfig(opts = {}) {
+          const silent = !!(opts && opts.silent);
           if (this.runState.running) {
             this.showToast('任务正在运行，等它结束再保存（避免运行结果被覆盖）', 'warning');
-            return;
+            return Promise.resolve(false);
           }
-          axios.post('/update', this.formData)
+          if (this.saving) return Promise.resolve(false);
+          this.saving = true;
+          return axios.post('/update', this.formData)
             .then(response => {
               if (response.data.success) {
                 this.configModified = false;
-                this.showToast(response.data.message, 'success');
+                if (!silent) this.showToast(response.data.message, 'success');
               } else {
                 this.showToast(response.data.message, 'error');
               }
-              console.log('Config saved result:', response.data);
+              return !!response.data.success;
             })
             .catch(error => {
               const msg = (error.response && error.response.data && error.response.data.message) || '保存失败';
               this.showToast(msg, 'error');
               console.error('Error saving config:', error);
-            });
+              return false;
+            })
+            .finally(() => { this.saving = false; });
         },
         refreshRunState() {
           axios.get('/run_status')
@@ -866,6 +879,9 @@
           if (confirm("确认删除任务 [#" + (index + 1) + ": " + this.formData.tasklist[index].taskname + "] 吗？"))
             this.formData.tasklist.splice(index, 1);
         },
+        taskKey(task) {
+          return [task.taskname || '', (task.shareurl || '').split('#')[0], task.savepath || ''].join('|');
+        },
         shareKey(task) {
           return (task.shareurl || '') + '|' + (task.pwd || '');
         },
@@ -965,6 +981,10 @@
         fixScheduleRange() {
           if (!this.formData.schedule) this.formData.schedule = {mode:'hours', every:1, at:'08:00'};
           var s = this.formData.schedule;
+          if (s.mode === 'custom') {
+            if (!s.raw) s.raw = this.formData.crontab || '';
+            return;
+          }
           s.every = parseInt(s.every) || 1;
           if (s.mode === 'days') {
             if (s.every < 1) s.every = 1;
@@ -978,6 +998,7 @@
         cronPreview() {
           try {
             var s = this.formData.schedule || {};
+            if (s.mode === 'custom') return s.raw || this.formData.crontab || '（请输入 Cron）';
             var every = parseInt(s.every) || 0;
             if (s.mode === 'days') {
               if (every < 1 || every > 30) return '（天数填 1-30）';
@@ -1010,9 +1031,11 @@
               "tasklist": [task]
             };
           } else if (this.configModified) {
-            if (!confirm('配置已修改但未保存，是否继续运行？')) {
+            if (!confirm('配置已修改，是否先保存再运行？')) {
               return;
             }
+            const saved = await this.saveConfig({ silent: true });
+            if (!saved) return;
           }
           $('#logModal').modal('toggle');
           this.modalLoading = true;
@@ -1099,11 +1122,11 @@
             const list = (response.data && response.data.data && response.data.data.tasklist) || [];
             const runtime = response.data && response.data.data && response.data.data.runtime;
             const byKey = {};
-            list.forEach(t => { byKey[(t.shareurl || '').split('#')[0]] = t; });
+            list.forEach(t => { byKey[this.taskKey(t)] = t; });
             this.syncingBan = true;
             if (runtime) this.$set(this.formData, 'runtime', runtime);
             (this.formData.tasklist || []).forEach(task => {
-              const hit = byKey[(task.shareurl || '').split('#')[0]];
+              const hit = byKey[this.taskKey(task)];
               if (!hit) return;
               if (hit.shareurl_ban && hit.shareurl_ban !== task.shareurl_ban) {
                 this.$set(task, 'shareurl_ban', hit.shareurl_ban);
@@ -1207,6 +1230,7 @@
             source_dir: this.fileSelect.sourceDir,
             task: this.formData.tasklist[this.fileSelect.index],
             magic_regex: this.formData.magic_regex,
+            preview_regex: !!this.fileSelect.previewRegex,
           }).then(response => {
             if (response.data.success) {
               this.fileSelect.fileList = response.data.data.list;

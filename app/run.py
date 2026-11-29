@@ -319,27 +319,28 @@ def update():
         fresh = _fresh_config_base()
         if fresh is None:
             return jsonify({"success": False, "message": "读取配置失败，请稍后重试"}), 503
-        config_data = fresh
+        candidate = fresh
         if isinstance(payload.get("tasklist"), list):
-            _merge_task_ban_flags(payload["tasklist"], config_data.get("tasklist"))
+            _merge_task_ban_flags(payload["tasklist"], candidate.get("tasklist"))
         allowed_keys = ["crontab", "push_config", "tasklist",
                         "magic_regex", "plugins", "source", "cloud_backup", "schedule"]
         for key, value in payload.items():
             if key in allowed_keys:
-                config_data[key] = value
+                candidate[key] = value
         if isinstance(payload.get("schedule"), dict):
             cron, err = build_crontab(payload["schedule"])
             if err:
                 return jsonify({"success": False, "message": err}), 400
-            config_data["schedule"] = payload["schedule"]
-            config_data["crontab"] = cron
+            candidate["schedule"] = payload["schedule"]
+            candidate["crontab"] = cron
         # 写盘前先验证 cron，避免失败时调度器已被暂停/清空
-        if config_data.get("crontab"):
+        if candidate.get("crontab"):
             try:
-                CronTrigger.from_crontab(config_data["crontab"])
+                CronTrigger.from_crontab(candidate["crontab"])
             except Exception:
                 return jsonify({"success": False, "message": "定时规则格式不正确"}), 400
-        Config.write_json(CONFIG_PATH, config_data)
+        Config.write_json(CONFIG_PATH, candidate)
+        config_data = candidate
     if reload_tasks():
         logging.info(">>> 配置更新成功")
         _fire_cloud_backup("save")
@@ -489,9 +490,14 @@ def bdpan_login():
 @app.route("/test_push", methods=["POST"])
 def test_push():
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
+        return jsonify({"success": False, "message": "未登录"}), 401
+    payload = _json_object()
+    if payload is None:
+        return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
+    override = payload.get("push_config") or {}
+    if not isinstance(override, dict):
+        return jsonify({"success": False, "message": "push_config 必须是对象"}), 400
     cfg = dict(config_data.get("push_config") or {})
-    override = (request.json or {}).get("push_config") or {}
     cfg.update({k: v for k, v in override.items() if v not in (None, "")})
     token = (cfg.get("PUSH_PLUS_TOKEN") or "").strip()
     if not token:
@@ -549,9 +555,15 @@ def account_info():
 
 # ---------------- 云端备份：设置自动备份到百度网盘（保留最近 N 份） ----------------
 def build_crontab(schedule):
-    """把 {mode: hours|days, every: N, at: HH:MM} 换算成 cron。返回 (cron, err)"""
+    """把 hours/days/custom 计划换算成 cron。返回 (cron, err)"""
     try:
         mode = (schedule.get("mode") or "hours").strip()
+        if mode == "custom":
+            raw = str(schedule.get("raw") or "").strip()
+            if not raw:
+                return "", "请输入自定义 Cron 表达式"
+            CronTrigger.from_crontab(raw)
+            return raw, ""
         every = int(schedule.get("every") or 0)
         at = (schedule.get("at") or "08:00").strip()
         if mode == "days":
@@ -564,30 +576,36 @@ def build_crontab(schedule):
             if hh < 0 or hh > 23 or mm < 0 or mm > 59:
                 return "", "时间超出范围"
             return f"{mm} {hh} */{every} * *", ""
-        else:
-            if every < 1 or every > 24:
-                return "", "每N小时：小时数填 1-24"
-            return (f"0 */{every} * * *" if every > 1 else "0 * * * *"), ""
+        if mode != "hours":
+            return "", "不支持的定时模式"
+        if every < 1 or every > 24:
+            return "", "每N小时：小时数填 1-24"
+        return (f"0 */{every} * * *" if every > 1 else "0 * * * *"), ""
     except Exception as e:
         return "", f"定时设置无效：{e}"
 
 
 def parse_crontab(cron):
-    """把常见 cron 反推回界面值，推不出就默认每小时"""
+    """把常见 cron 反推回界面值；不支持的表达式保留为 custom/raw"""
+    raw = (cron or "").strip()
     try:
-        parts = (cron or "").strip().split()
+        parts = raw.split()
         if len(parts) == 5:
-            mm, hh, dom, _, _ = parts
+            mm, hh, dom, month, dow = parts
             m = re.match(r"^\*/(\d+)$", dom)
-            if m and 1 <= int(m.group(1)) <= 30 and mm.isdigit() and hh.isdigit():
+            if (m and 1 <= int(m.group(1)) <= 30 and mm.isdigit() and hh.isdigit()
+                    and month == "*" and dow == "*"):
                 return {"mode": "days", "every": int(m.group(1)), "at": f"{int(hh):02d}:{int(mm):02d}"}
             m = re.match(r"^\*/(\d+)$", hh)
-            if m and 1 <= int(m.group(1)) <= 24 and mm == "0":
+            if (m and 1 <= int(m.group(1)) <= 24 and mm == "0"
+                    and dom == "*" and month == "*" and dow == "*"):
                 return {"mode": "hours", "every": int(m.group(1)), "at": "08:00"}
-            if hh == "*" and mm == "0":
+            if hh == "*" and mm == "0" and dom == "*" and month == "*" and dow == "*":
                 return {"mode": "hours", "every": 1, "at": "08:00"}
     except Exception:
         pass
+    if raw:
+        return {"mode": "custom", "raw": raw}
     return {"mode": "hours", "every": 1, "at": "08:00"}
 
 
@@ -1013,7 +1031,7 @@ def get_share_detail():
         "share": {"title": _extract_share_title(rs.get("raw"), url, pwd, entries) if need_title else ""},
     }
 
-    if task:
+    if task and bool(req.get("preview_regex")):
         try:
             preview_regex(data, task, magic_regex)
         except Exception as e:
@@ -1120,14 +1138,21 @@ def _path_to_fid(path):
 @app.route("/delete_file", methods=["POST"])
 def delete_file():
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
+        return jsonify({"success": False, "message": "未登录"}), 401
+    if _run_snapshot().get("running"):
+        return jsonify({"success": False, "message": "任务正在运行，等它结束再删除文件"}), 409
     try:
-        req = request.json or {}
+        req = _json_object()
+        if req is None:
+            return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
         rel = req.get("fid") or _path_to_fid(req.get("path"))
         if rel in ("", "0"):
             raise ValueError("不能删除根目录")
-        account = Baidu()
-        response = account.delete_paths([rel])
+        with _CONFIG_LOCK:
+            if _run_snapshot().get("running"):
+                return jsonify({"success": False, "message": "任务正在运行，等它结束再删除文件"}), 409
+            account = Baidu()
+            response = account.delete_paths([rel])
         response["success"] = response.get("code") == 0
         return jsonify(response)
     except Exception as e:
@@ -1137,16 +1162,23 @@ def delete_file():
 @app.route("/rename_file", methods=["POST"])
 def rename_file():
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
+        return jsonify({"success": False, "message": "未登录"}), 401
+    if _run_snapshot().get("running"):
+        return jsonify({"success": False, "message": "任务正在运行，等它结束再重命名"}), 409
     try:
-        req = request.json or {}
+        req = _json_object()
+        if req is None:
+            return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
         rel = req.get("fid") or _path_to_fid(req.get("path"))
         file_name = req.get("file_name")
         if rel and file_name:
             save_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
             old_name = rel.rsplit("/", 1)[-1]
-            account = Baidu()
-            ok, raw = account.rename_file(save_dir, old_name, file_name)
+            with _CONFIG_LOCK:
+                if _run_snapshot().get("running"):
+                    return jsonify({"success": False, "message": "任务正在运行，等它结束再重命名"}), 409
+                account = Baidu()
+                ok, raw = account.rename_file(save_dir, old_name, file_name)
             response = {"code": 0 if ok else 1, "message": "ok" if ok else json.dumps(raw, ensure_ascii=False)[:300]}
             response["success"] = ok
             return jsonify(response)
@@ -1183,24 +1215,24 @@ def add_task():
     return jsonify({"success": True, "code": 0, "message": "任务添加成功", "data": request_data})
 
 
-def run_python(args):
+def run_python(script_path=SCRIPT_PATH, config_path=CONFIG_PATH):
     logging.info(">>> 定时运行任务")
     run_id = _run_start("schedule", "定时任务")
     if run_id is None:
         logging.warning(">>> 已有任务正在运行，跳过这次定时执行")
         return
     try:
-        _do_run_python(args)
+        _do_run_python(script_path, config_path)
     finally:
         _run_end(run_id)
 
 
-def _do_run_python(args):
+def _do_run_python(script_path, config_path):
     timed_out = {"flag": False}
     try:
         proc = subprocess.Popen(
-            f"{PYTHON_PATH} {args}",
-            shell=True,
+            [PYTHON_PATH, "-u", script_path, config_path],
+            shell=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1217,9 +1249,7 @@ def _do_run_python(args):
             pass
         return
 
-    def _kill():
-        timed_out["flag"] = True
-        # 杀整个进程组：只杀 shell 会把真正在跑的 python 子进程留在后台
+    def kill_process():
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except Exception:
@@ -1228,23 +1258,40 @@ def _do_run_python(args):
             except Exception:
                 pass
 
+    def _kill():
+        timed_out["flag"] = True
+        kill_process()
+
     killer = threading.Timer(TASK_TIMEOUT, _kill)
     killer.daemon = True
     killer.start()
+    completed = False
     try:
         for line in proc.stdout:
             line = line.rstrip()
             if line:
                 logging.info(line)
         proc.wait()
+        completed = True
     except Exception as e:
         logging.error(f">>> 定时任务读取输出失败: {e}")
     finally:
+        if not completed and proc.poll() is None:
+            kill_process()
         killer.cancel()
         try:
             proc.stdout.close()
         except Exception:
             pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
     if timed_out["flag"]:
         logging.error(f">>> 任务执行超时(>{TASK_TIMEOUT}s)，强制终止")
     elif proc.returncode == 0:
@@ -1267,7 +1314,7 @@ def reload_tasks():
         scheduler.add_job(
             run_python,
             trigger=trigger,
-            args=[f"{SCRIPT_PATH} {CONFIG_PATH}"],
+            args=[SCRIPT_PATH, CONFIG_PATH],
             id=SCRIPT_PATH,
             max_instances=1,
             coalesce=True,
