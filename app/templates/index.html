@@ -100,13 +100,17 @@
             <div class="form-group row">
               <label class="col-sm-2 col-form-label">执行频率</label>
               <div class="col-sm-10">
-                <div class="form-check" style="padding-top:8px">
-                  <input type="radio" id="schedH" value="hours" v-model="formData.schedule.mode" class="form-check-input" @change="fixScheduleRange">
-                  <label class="form-check-label mr-2" for="schedH">每</label>
+                <div class="d-flex flex-wrap align-items-center" style="padding-top:8px">
+                  <div class="form-check form-check-inline">
+                    <input type="radio" id="schedH" value="hours" v-model="formData.schedule.mode" class="form-check-input" @change="fixScheduleRange">
+                    <label class="form-check-label mr-2" for="schedH">每</label>
+                  </div>
                   <input type="number" min="1" max="24" v-model.number="formData.schedule.every" class="form-control d-inline-block" style="width:90px" :disabled="formData.schedule.mode!=='hours'">
                   <span class="mr-3">小时执行一次</span>
-                  <input type="radio" id="schedD" value="days" v-model="formData.schedule.mode" class="form-check-input ml-2" @change="fixScheduleRange">
-                  <label class="form-check-label mr-2" for="schedD">每</label>
+                  <div class="form-check form-check-inline">
+                    <input type="radio" id="schedD" value="days" v-model="formData.schedule.mode" class="form-check-input" @change="fixScheduleRange">
+                    <label class="form-check-label mr-2" for="schedD">每</label>
+                  </div>
                   <input type="number" min="1" max="30" v-model.number="formData.schedule.every" class="form-control d-inline-block" style="width:90px" :disabled="formData.schedule.mode!=='days'">
                   <span class="mr-2">天</span>
                   <input type="time" v-model="formData.schedule.at" class="form-control d-inline-block" style="width:130px" :disabled="formData.schedule.mode!=='days'">
