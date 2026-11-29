@@ -261,7 +261,7 @@
                           </div>
                         </div>
                       </div>
-                      <div class="small mt-1 text-muted" v-if="checkingUrls[task.shareurl]">
+                      <div class="small mt-1 text-muted" v-if="checkingUrls[shareKey(task)]">
                         <span class="spinner-border spinner-border-sm mr-1"></span>正在校验分享链接…
                       </div>
                     </div>
@@ -269,7 +269,7 @@
                   <div class="form-group row" title="百度分享链接的提取码；留空则从分享链接 ?pwd= 中读取">
                     <label class="col-sm-2 col-form-label">提取码</label>
                     <div class="col-sm-10">
-                      <input type="text" name="pwd[]" class="form-control" v-model="task.pwd" placeholder="可选，4 位提取码">
+                      <input type="text" name="pwd[]" class="form-control" v-model="task.pwd" placeholder="可选，4 位提取码" @blur="task.shareurl && changeShareurl(task, true)">
                     </div>
                   </div>
                   <div class="form-group row">
@@ -801,7 +801,8 @@
             });
         },
         addTask() {
-          newTask = { ...this.newTask }
+          // 深拷贝默认值，避免多个任务共享 runweek/addition 等嵌套对象
+          newTask = JSON.parse(JSON.stringify(this.newTask));
           newTask.taskname = this.taskNameFilter;
           if (this.formData.tasklist.length > 0) {
             lastTask = this.formData.tasklist[this.formData.tasklist.length - 1];
@@ -865,23 +866,28 @@
           if (confirm("确认删除任务 [#" + (index + 1) + ": " + this.formData.tasklist[index].taskname + "] 吗？"))
             this.formData.tasklist.splice(index, 1);
         },
+        shareKey(task) {
+          return (task.shareurl || '') + '|' + (task.pwd || '');
+        },
         changeShareurl(task, force = false) {
           if (!task.shareurl)
             return;
           const url = task.shareurl;
+          const pwd = task.pwd || '';
+          const key = url + '|' + pwd;
           // 刚校验过就不再重复请求（成功 60 秒 / 失败 10 秒内），点刷新按钮可强制重查
           if (!force) {
-            if (this.checkingUrls[url]) return;
-            const age = Date.now() - (this.checkedAt[url] || 0);
-            if (this.checkedAt[url] && age < (task.shareurl_ban ? 10000 : 60000)) return;
+            if (this.checkingUrls[key]) return;
+            const age = Date.now() - (this.checkedAt[key] || 0);
+            if (this.checkedAt[key] && age < (task.shareurl_ban ? 10000 : 60000)) return;
           }
-          this.$set(this.checkingUrls, url, true);
+          this.$set(this.checkingUrls, key, true);
           // 显式置 null：表示「用户重新检查过，旧提醒先作废」，
           // 保存时后端就不会再用磁盘里的旧失效标记把它盖回来
           this.$set(task, "shareurl_ban", null);
           // 从URL中提取任务名
           try {
-            const matches = decodeURIComponent(task.shareurl).match(/\/(\w{32})-([^\/]+)$/);
+            const matches = decodeURIComponent(url).match(/\/(\w{32})-([^\/]+)$/);
             if (matches) {
               task.taskname = task.taskname == "" ? matches[2] : task.taskname;
               task.savepath = this.fillTaskname(task.savepath, matches[2]);
@@ -889,41 +895,48 @@
           } catch (e) {
             console.error("Error decodeURIComponent:", e);
           }
-          // 从分享中提取任务名
+          // 从分享中提取任务名；已有任务名时让后端跳过额外的标题 HTTP 请求
           axios.post('/get_share_detail', {
-            shareurl: task.shareurl
+            shareurl: url,
+            pwd: pwd,
+            taskname: task.taskname || '',
+            need_title: !task.taskname
           }).then(response => {
+            // 用户在校验期间又改了链接/提取码：旧响应不能覆盖新输入
+            if (task.shareurl !== url || (task.pwd || '') !== pwd) return;
             const share_detail = (response.data && response.data.data) || {};
             if (!response.data.success) {
               const errText = share_detail.error || '分享链接检查失败';
               if (errText.includes("提取码")) {
                 const passcode = prompt("检查失败[" + errText + "]，请输入提取码：");
                 if (passcode != null) {
+                  if (task.shareurl !== url) return;
                   if (/([?&]pwd=)[^#&]*/.test(task.shareurl)) {
                     task.shareurl = task.shareurl.replace(/([?&]pwd=)[^#&]*/, `$1${passcode}`);
                   } else {
                     task.shareurl = task.shareurl + (task.shareurl.includes('?') ? '&' : '?') + 'pwd=' + passcode;
                   }
+                  task.pwd = passcode;
                   this.changeShareurl(task, true);
                   return;
                 }
               }
               this.$set(task, "shareurl_ban", errText);
-              this.$set(this.checkedAt, url, Date.now());
+              this.$set(this.checkedAt, key, Date.now());
               this.showToast(`《${task.taskname || '任务'}》${errText}`, 'warning', 6000);
             } else if (share_detail.share && share_detail.share.title) {
               task.taskname = task.taskname == "" ? share_detail.share.title : task.taskname;
               task.savepath = this.fillTaskname(task.savepath, share_detail.share.title);
               this.$set(task, "shareurl_ban", null);
-              this.$set(this.checkedAt, url, Date.now());
+              this.$set(this.checkedAt, key, Date.now());
             } else {
               this.$set(task, "shareurl_ban", null);
-              this.$set(this.checkedAt, url, Date.now());
+              this.$set(this.checkedAt, key, Date.now());
             }
           }).catch(error => {
             console.error('Error get_share_detail:', error);
           }).finally(() => {
-            this.$delete(this.checkingUrls, url);
+            this.$delete(this.checkingUrls, key);
           });
         },
         cloudBackup(action) {
@@ -1028,41 +1041,50 @@
               }
               throw new Error(`HTTP error! Status: ${response.status}`);
             }
-            // 2. 处理 SSE 流
+            // 2. 处理 SSE 流：保留跨 chunk 的半行，并按流式解码 UTF-8
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let partialData = '';
-            while (true) {
+            let finished = false;
+            const consumeLine = (rawLine) => {
+              const line = rawLine.replace(/\r$/, '');
+              if (!line.trim()) return;
+              if (!line.startsWith('data:')) {
+                console.warn('Unexpected line:', line);
+                return;
+              }
+              const eventData = line.substring(5).trim();
+              if (eventData === '[DONE]') {
+                finished = true;
+                this.modalLoading = false;
+                // 只同步运行状态/失效标记，不整表刷新，避免丢掉未保存编辑
+                this.syncBanStatus(true);
+                this.refreshRunState();
+                return;
+              }
+              this.run_log += eventData + '\n';
+              this.$nextTick(() => {
+                const modalBody = document.querySelector('.modal-body');
+                if (modalBody) modalBody.scrollTop = modalBody.scrollHeight;
+              });
+            };
+            while (!finished) {
               const { done, value } = await reader.read();
               if (done) {
+                partialData += decoder.decode();
+                if (partialData) consumeLine(partialData);
                 break;
               }
-              partialData += decoder.decode(value);
-              const lines = partialData.split('\n').filter(line => line.trim() !== '');
-              for (const line of lines) {
-                if (line.startsWith('data:')) {
-                  const eventData = line.substring(5).trim();
-                  if (eventData === '[DONE]') {
-                    this.modalLoading = false;
-                    if (task_index == null) {
-                      this.fetchData();
-                    } else {
-                      // 单任务运行：同步失效状态，链接失效时运行按钮变黄色感叹号
-                      this.syncBanStatus(true);
-                    }
-                    break;
-                  }
-                  this.run_log += eventData + '\n';
-                  // 在更新 run_log 后将滚动条滚动到底部
-                  this.$nextTick(() => {
-                    const modalBody = document.querySelector('.modal-body');
-                    modalBody.scrollTop = modalBody.scrollHeight;
-                  });
-                } else {
-                  console.warn('Unexpected line:', line);
-                }
+              partialData += decoder.decode(value, { stream: true });
+              let newline;
+              while (!finished && (newline = partialData.indexOf('\n')) >= 0) {
+                consumeLine(partialData.slice(0, newline));
+                partialData = partialData.slice(newline + 1);
               }
-              partialData = '';
+            }
+            if (!finished) {
+              this.modalLoading = false;
+              this.refreshRunState();
             }
           } catch (error) {
             this.modalLoading = false;
@@ -1236,8 +1258,12 @@
         },
         selectCurrentFolder(addTaskname = false) {
           if (this.fileSelect.selectShare) {
-            this.formData.tasklist[this.fileSelect.index].shareurl_ban = null;
-            this.formData.tasklist[this.fileSelect.index].shareurl = this.fileSelect.shareurl;
+            const task = this.formData.tasklist[this.fileSelect.index];
+            const base = this.getShareurl(this.fileSelect.shareurl);
+            const dir = (this.fileSelect.sourceDir || '').replace(/^\/+|\/+$/g, '');
+            task.shareurl_ban = null;
+            task.shareurl_ban_at = undefined;
+            task.shareurl = dir ? `${base}#list/path=${encodeURIComponent('/' + dir)}` : base;
           } else {
             this.formData.tasklist[this.fileSelect.index].savepath = "/" + this.fileSelect.paths.map(item => item.name).join("/");
             if (addTaskname) {

@@ -34,7 +34,7 @@ import time
 
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, parent_dir)
-from baidu_auto_save import Baidu, Config, MagicRename
+from baidu_auto_save import Baidu, Config, MagicRename, task_identity
 
 print(
     r"""
@@ -84,34 +84,34 @@ _CONFIG_LOCK = threading.RLock()
 
 # 当前是否有转存任务在跑（定时/手动共用），用来防并发和给页面显示状态
 _RUN_LOCK = threading.Lock()
-_RUN_STATE = {"running": False, "kind": "", "task": "", "started": 0.0}
+_RUN_STATE = {"running": False, "kind": "", "task": "", "started": 0.0, "generation": 0}
 
 
 def _run_start(kind="", task=""):
-    """占用运行位；已有任务在跑（且没超时）就返回 False"""
-    now = time.time()
-    with _RUN_LOCK:
-        if _RUN_STATE["running"] and now - _RUN_STATE["started"] < TASK_TIMEOUT + 120:
-            return False
-        _RUN_STATE.update({"running": True, "kind": kind, "task": task, "started": now})
-        return True
+    """占用运行位；与配置提交共用 _CONFIG_LOCK，避免检查/写入之间插入新任务"""
+    with _CONFIG_LOCK:
+        with _RUN_LOCK:
+            if _RUN_STATE["running"]:
+                return None
+            generation = _RUN_STATE["generation"] + 1
+            _RUN_STATE.update({
+                "running": True, "kind": kind, "task": task,
+                "started": time.time(), "generation": generation,
+            })
+            return generation
 
 
-def _run_end():
+def _run_end(generation):
     with _RUN_LOCK:
-        _RUN_STATE.update({"running": False, "kind": "", "task": "", "started": 0.0})
+        if _RUN_STATE.get("generation") == generation:
+            _RUN_STATE.update({"running": False, "kind": "", "task": "", "started": 0.0})
 
 
 def _run_snapshot():
     with _RUN_LOCK:
         st = dict(_RUN_STATE)
-    # 进程异常退出时状态可能残留，超时就直接当作没在跑
     if st["running"]:
-        elapsed = time.time() - st["started"]
-        if elapsed > TASK_TIMEOUT + 120:
-            st["running"] = False
-        else:
-            st["elapsed"] = int(elapsed)
+        st["elapsed"] = int(time.time() - st["started"])
     return st
 
 
@@ -132,14 +132,14 @@ def _read_disk_config():
 
 
 def _fresh_config_base():
-    """以磁盘最新配置为底，同时保证 webui 凭据存在（登录态依赖它）"""
+    """以磁盘最新配置为底，同时保证 webui 凭据存在；读取失败时返回 None"""
     base = _read_disk_config()
     if not isinstance(base, dict):
-        return config_data
+        return None
     old = config_data.get("webui") or {}
     webui = base.get("webui")
-    if not isinstance(webui, dict) or not webui.get("username"):
-        if isinstance(old, dict) and old.get("username"):
+    if not isinstance(webui, dict) or not webui.get("username") or not webui.get("password"):
+        if isinstance(old, dict) and old.get("username") and old.get("password"):
             base["webui"] = old
     return base
 
@@ -157,7 +157,9 @@ def _merge_task_ban_flags(tasks, disk_tasks):
     bans = {}
     for t in disk_tasks:
         if isinstance(t, dict) and t.get("shareurl_ban"):
-            bans[t.get("shareurl")] = t
+            key = task_identity(t)
+            if key is not None:
+                bans.setdefault(key, []).append(t)
     merged = 0
     for t in tasks:
         if not isinstance(t, dict) or t.get("shareurl_ban"):
@@ -168,9 +170,11 @@ def _merge_task_ban_flags(tasks, disk_tasks):
             t.pop("shareurl_ban", None)
             t.pop("shareurl_ban_at", None)
             continue
-        old = bans.get(t.get("shareurl"))
-        if old is None:
+        key = task_identity(t)
+        matches = bans.get(key) if key is not None else None
+        if not matches:
             continue
+        old = matches.pop(0)
         t["shareurl_ban"] = old["shareurl_ban"]
         if old.get("shareurl_ban_at") is not None:
             t["shareurl_ban_at"] = old["shareurl_ban_at"]
@@ -215,6 +219,12 @@ def gen_md5(string):
     md5 = hashlib.md5()
     md5.update(string.encode("utf-8"))
     return md5.hexdigest()
+
+
+def _json_object():
+    """请求体必须是 JSON object；静默解析失败时返回 None"""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
 
 
 def get_login_token():
@@ -281,7 +291,7 @@ def get_data():
     if not is_login():
         return jsonify({"success": False, "message": "未登录"})
     data = Config.read_json(CONFIG_PATH)
-    del data["webui"]
+    data.pop("webui", None)
     data["api_token"] = get_login_token()
     data["task_plugins_config_default"] = task_plugins_config_default
     return jsonify({"success": True, "data": data})
@@ -291,65 +301,85 @@ def get_data():
 def update():
     global config_data
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
-    if _run_snapshot().get("running"):
-        # 子进程结束时会整份回写配置，运行期间保存会被它覆盖，直接拒绝
-        return jsonify({"success": False, "message": "任务正在运行，等它结束再保存"}), 409
-    payload = request.json or {}
-    if not isinstance(payload, dict):
-        payload = {}
+        return jsonify({"success": False, "message": "未登录"}), 401
+    payload = _json_object()
+    if payload is None:
+        return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
+    if "tasklist" in payload and (
+        not isinstance(payload["tasklist"], list)
+        or any(not isinstance(x, dict) for x in payload["tasklist"])
+    ):
+        return jsonify({"success": False, "message": "tasklist 必须是任务对象数组"}), 400
+    if "schedule" in payload and not isinstance(payload["schedule"], dict):
+        return jsonify({"success": False, "message": "schedule 必须是对象"}), 400
     with _CONFIG_LOCK:
-        # 先同步磁盘上的最新配置（后台转存子进程会写回 shareurl_ban 等运行状态），
-        # 再叠加用户这次的修改，避免用旧的内存副本把刚检测到的失效提醒抹掉
-        config_data = _fresh_config_base()
+        if _run_snapshot().get("running"):
+            return jsonify({"success": False, "message": "任务正在运行，等它结束再保存"}), 409
+        # 先同步磁盘最新配置，读取失败时拒绝写入，不能退回旧内存副本
+        fresh = _fresh_config_base()
+        if fresh is None:
+            return jsonify({"success": False, "message": "读取配置失败，请稍后重试"}), 503
+        config_data = fresh
         if isinstance(payload.get("tasklist"), list):
             _merge_task_ban_flags(payload["tasklist"], config_data.get("tasklist"))
         allowed_keys = ["crontab", "push_config", "tasklist",
                         "magic_regex", "plugins", "source", "cloud_backup", "schedule"]
         for key, value in payload.items():
             if key in allowed_keys:
-                config_data.update({key: value})
+                config_data[key] = value
         if isinstance(payload.get("schedule"), dict):
             cron, err = build_crontab(payload["schedule"])
             if err:
-                return jsonify({"success": False, "message": err})
+                return jsonify({"success": False, "message": err}), 400
             config_data["schedule"] = payload["schedule"]
             config_data["crontab"] = cron
+        # 写盘前先验证 cron，避免失败时调度器已被暂停/清空
+        if config_data.get("crontab"):
+            try:
+                CronTrigger.from_crontab(config_data["crontab"])
+            except Exception:
+                return jsonify({"success": False, "message": "定时规则格式不正确"}), 400
         Config.write_json(CONFIG_PATH, config_data)
     if reload_tasks():
         logging.info(">>> 配置更新成功")
         _fire_cloud_backup("save")
         return jsonify({"success": True, "message": "配置更新成功"})
-    else:
-        logging.info(">>> 配置更新失败")
-        return jsonify({"success": False, "message": "配置更新失败"})
+    logging.info(">>> 配置更新失败")
+    return jsonify({"success": False, "message": "配置更新失败"})
 @app.route("/run_script_now", methods=["POST"])
 def run_script_now():
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
-    body = request.json or {}
+        return jsonify({"success": False, "message": "未登录"}), 401
+    body = _json_object()
+    if body is None:
+        return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
     tasklist = body.get("tasklist", [])
+    if not isinstance(tasklist, list) or any(not isinstance(x, dict) for x in tasklist):
+        return jsonify({"success": False, "message": "tasklist 必须是任务对象数组"}), 400
     task_name = tasklist[0].get("taskname", "") if tasklist else "全部任务"
-    if not _run_start("manual", task_name):
+    run_id = _run_start("manual", task_name)
+    if run_id is None:
         logging.warning(">>> 已有任务在运行，本次手动运行被拒绝")
         return jsonify({"success": False, "message": "已有任务正在运行，请等它结束再试"}), 409
     command = [PYTHON_PATH, "-u", SCRIPT_PATH, CONFIG_PATH]
-    logging.info(
-        f">>> 手动运行任务 [{tasklist[0].get('taskname') if len(tasklist)>0 else 'ALL'}] 开始执行..."
-    )
+    logging.info(f">>> 手动运行任务 [{tasklist[0].get('taskname') if tasklist else 'ALL'}] 开始执行...")
+    # 防御客户端在流式生成器启动前断开：兜底释放运行位
+    watchdog = threading.Timer(TASK_TIMEOUT + 120, lambda: _run_end(run_id))
+    watchdog.daemon = True
+    watchdog.start()
 
     def generate_output():
+        process = None
+        killer = None
+        timed_out = {"flag": False}
+        completed = {"flag": False}
         try:
             process_env = os.environ.copy()
             process_env["PYTHONIOENCODING"] = "utf-8"
             if body.get("baidu_test"):
                 process_env["BAIDU_TEST"] = "true"
-                process_env["TASKLIST"] = json.dumps(
-                    body.get("tasklist", []), ensure_ascii=False
-                )
-                process_env["PUSH_CONFIG"] = json.dumps(
-                    body.get("push_config", {}), ensure_ascii=False
-                )
+                process_env["TASKLIST"] = json.dumps(body.get("tasklist", []), ensure_ascii=False)
+                process_env["PUSH_CONFIG"] = json.dumps(body.get("push_config", {}), ensure_ascii=False)
             if tasklist:
                 process_env["TASKLIST"] = json.dumps(tasklist, ensure_ascii=False)
             process = subprocess.Popen(
@@ -361,17 +391,64 @@ def run_script_now():
                 errors="replace",
                 bufsize=1,
                 env=process_env,
+                start_new_session=True,
             )
-            try:
-                for line in iter(process.stdout.readline, ""):
-                    logging.info(line.strip())
-                    yield f"data: {line}\n\n"
-                yield "data: [DONE]\n\n"
-            finally:
-                process.stdout.close()
-                process.wait()
+
+            def _kill():
+                timed_out["flag"] = True
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+
+            killer = threading.Timer(TASK_TIMEOUT, _kill)
+            killer.daemon = True
+            killer.start()
+            for line in iter(process.stdout.readline, ""):
+                logging.info(line.strip())
+                yield f"data: {line}\n\n"
+            if timed_out["flag"]:
+                yield f"data: ⚠️ 任务执行超时(>{TASK_TIMEOUT}s)，已强制终止\n\n"
+            yield "data: [DONE]\n\n"
+            for line in iter(process.stdout.readline, ""):
+                logging.info(line.strip())
+                yield f"data: {line}\n\n"
+            completed["flag"] = True
+            if timed_out["flag"]:
+                yield f"data: ⚠️ 任务执行超时(>{TASK_TIMEOUT}s)，已强制终止\n\n"
+            yield "data: [DONE]\n\n"
         finally:
-            _run_end()
+            try:
+                if process is not None:
+                    # 客户端提前断开/读取异常时，不能等子进程自然退出；先杀整组再 wait
+                    if process.poll() is None and (not completed["flag"] or timed_out["flag"]):
+                        try:
+                            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                        except Exception:
+                            try:
+                                process.kill()
+                            except Exception:
+                                pass
+                    try:
+                        process.stdout.close()
+                    except Exception:
+                        pass
+                    try:
+                        process.wait(timeout=10)
+                    except Exception:
+                        try:
+                            process.kill()
+                            process.wait(timeout=5)
+                        except Exception:
+                            pass
+            finally:
+                watchdog.cancel()
+                if killer is not None:
+                    killer.cancel()
+                _run_end(run_id)
 
     return Response(
         stream_with_context(generate_output()),
@@ -680,19 +757,36 @@ def do_cloud_restore():
         data, err = _cloud_download_json(account, backs[0]["remote"])
         if data is None:
             return False, err
-        if os.path.exists(CONFIG_PATH):
+        if data.get("crontab"):
             try:
-                shutil.copy2(CONFIG_PATH, CONFIG_PATH + ".bak-" + time.strftime("%Y%m%d%H%M%S"))
+                CronTrigger.from_crontab(data["crontab"])
             except Exception:
-                pass
-        Config.write_json(CONFIG_PATH, data)
-        config_data = data
-        if not config_data.get("magic_regex"):
-            config_data["magic_regex"] = MagicRename().magic_regex
+                return False, "备份里的定时规则格式不正确，已取消恢复"
+        with _CONFIG_LOCK:
+            if _run_snapshot().get("running"):
+                return False, "任务正在运行，等它结束再恢复配置"
+            # WebUI 凭据以当前服务器为准，避免旧备份把登录态覆盖掉
+            current_webui = config_data.get("webui")
+            if isinstance(current_webui, dict):
+                data["webui"] = current_webui
+            if not data.get("magic_regex"):
+                data["magic_regex"] = MagicRename().magic_regex
+            if not isinstance(data.get("schedule"), dict):
+                try:
+                    data["schedule"] = parse_crontab(data.get("crontab", ""))
+                except Exception:
+                    data["schedule"] = {"mode": "hours", "every": 1, "at": "08:00"}
+            if os.path.exists(CONFIG_PATH):
+                try:
+                    shutil.copy2(CONFIG_PATH, CONFIG_PATH + ".bak-" + time.strftime("%Y%m%d%H%M%S"))
+                except Exception:
+                    pass
+            Config.write_json(CONFIG_PATH, data)
+            config_data = data
         reload_tasks()
         n = len(data.get("tasklist") or [])
         logging.info(f">>> 已从云端恢复配置（{backs[0]['name']}）：{n} 个任务")
-        return True, f"已从云端恢复 {n} 个任务（{backs[0]['mtime'] or backs[0]['name']}），页面即将刷新"
+        return True, f"已恢复 {n} 个任务（{backs[0]['mtime'] or backs[0]['name']}），页面即将刷新"
     except Exception as e:
         logging.error(traceback.format_exc())
         return False, f"恢复异常：{e}"
@@ -715,8 +809,11 @@ def cloud_backup_status():
 @app.route("/cloud_backup", methods=["POST"])
 def cloud_backup():
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
-    action = ((request.json or {}).get("action") or "now").strip()
+        return jsonify({"success": False, "message": "未登录"}), 401
+    payload = _json_object()
+    if payload is None:
+        return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
+    action = str(payload.get("action") or "now").strip()
     if action == "restore":
         if _run_snapshot().get("running"):
             return jsonify({"success": False, "message": "任务正在运行，等它结束再恢复配置"})
@@ -779,7 +876,7 @@ def _ancestor_paths(rel):
 
 
 def _extract_share_title(raw, url, pwd, items):
-    """尽力推导百度分享标题：bdpan 原始字段 → 分享页 title → 单一顶层目录名"""
+    """尽力推导百度分享标题：bdpan 原始字段 → 单一顶层目录名 → 分享页 title"""
     def _pick(d):
         if not isinstance(d, dict):
             return ""
@@ -799,13 +896,13 @@ def _extract_share_title(raw, url, pwd, items):
                 t = _pick(data.get(sub))
                 if t:
                     return t
-    t = _shorturl_title(url)
-    if t:
-        return t
     if isinstance(items, list) and len(items) == 1 and items[0].get("dir"):
         name = (items[0].get("file_name") or "").strip()
         if name:
             return name
+    t = _shorturl_title(url)
+    if t:
+        return t
     return ""
 
 
@@ -852,14 +949,17 @@ def _shorturl_title(url):
         with urllib.request.urlopen(req, timeout=8) as r:
             d = json.loads(r.read().decode("utf-8", "ignore"))
         title = ""
-        if isinstance(d, dict) and d.get("errno") in (None, 0):
-            title = (d.get("title") or "").strip()
-            title = title if len(title) >= 2 else ""
+        if not isinstance(d, dict) or d.get("errno") not in (None, 0):
+            return ""  # 瞬时接口错误不缓存，避免 24 小时都拿不到标题
+        title = (d.get("title") or "").strip()
+        title = title if len(title) >= 2 else ""
         with _TITLE_CACHE_LOCK:
             if len(_TITLE_CACHE) >= 512:
                 now = time.time()
                 for key in [k for k, v in _TITLE_CACHE.items() if now - v[0] >= _TITLE_CACHE_TTL]:
                     _TITLE_CACHE.pop(key, None)
+                if len(_TITLE_CACHE) >= 512:
+                    _TITLE_CACHE.pop(min(_TITLE_CACHE, key=lambda k: _TITLE_CACHE[k][0]), None)
             _TITLE_CACHE[shorturl] = (time.time(), title)
         return title
     except Exception:
@@ -869,12 +969,22 @@ def _shorturl_title(url):
 @app.route("/get_share_detail", methods=["POST"])
 def get_share_detail():
     if not is_login():
-        return jsonify({"success": False, "message": "未登录"})
-    req = request.json or {}
+        return jsonify({"success": False, "message": "未登录"}), 401
+    req = _json_object()
+    if req is None:
+        return jsonify({"success": False, "message": "请求体必须是 JSON 对象"}), 400
     shareurl = req.get("shareurl", "")
     source_dir = req.get("source_dir", "") or ""
     task = req.get("task") or {}
     magic_regex = req.get("magic_regex", {})
+    if not isinstance(shareurl, str) or not shareurl.strip():
+        return jsonify({"success": False, "message": "分享链接不能为空"}), 400
+    if not isinstance(source_dir, str) or not isinstance(task, dict) or not isinstance(magic_regex, dict):
+        return jsonify({"success": False, "message": "请求参数格式不正确"}), 400
+    if req.get("pwd") is not None and not isinstance(req.get("pwd"), str):
+        return jsonify({"success": False, "message": "提取码格式不正确"}), 400
+    if task.get("pwd") is not None and not isinstance(task.get("pwd"), str):
+        return jsonify({"success": False, "message": "任务提取码格式不正确"}), 400
     account = Baidu()
     url, pwd, url_subdir = Baidu.extract_share(shareurl, task.get("pwd") or req.get("pwd", ""))
     if not source_dir:
@@ -895,11 +1005,12 @@ def get_share_detail():
         return jsonify({"success": False, "data": {"error": err}})
 
     entries = [_share_item_adapter(x, source_dir) for x in rs.get("list", [])]
+    need_title = bool(req.get("need_title", True))
     data = {
         "list": entries,
         "paths": _ancestor_paths(source_dir),
         "has_more": False,
-        "share": {"title": _extract_share_title(rs.get("raw"), url, pwd, entries)},
+        "share": {"title": _extract_share_title(rs.get("raw"), url, pwd, entries) if need_title else ""},
     }
 
     if task:
@@ -1050,22 +1161,20 @@ def add_task():
     global config_data
     if not is_login():
         return jsonify({"success": False, "code": 1, "message": "未登录"}), 401
-    if _run_snapshot().get("running"):
-        return jsonify({"success": False, "code": 3, "message": "任务正在运行，等它结束再添加"}), 409
-    request_data = request.json
-    required_fields = ["taskname", "shareurl", "savepath"]
-    for field in required_fields:
-        if field not in request_data or not request_data[field]:
-            return (
-                jsonify({"success": False, "code": 2, "message": f"缺少必要字段: {field}"}),
-                400,
-            )
+    request_data = _json_object()
+    if request_data is None:
+        return jsonify({"success": False, "code": 2, "message": "请求体必须是 JSON 对象"}), 400
+    for field in ("taskname", "shareurl", "savepath"):
+        if not isinstance(request_data.get(field), str) or not request_data[field].strip():
+            return jsonify({"success": False, "code": 2, "message": f"缺少或无效的必要字段: {field}"}), 400
     if not request_data.get("addition"):
         request_data["addition"] = task_plugins_config_default
     with _CONFIG_LOCK:
+        if _run_snapshot().get("running"):
+            return jsonify({"success": False, "code": 3, "message": "任务正在运行，等它结束再添加"}), 409
         disk = _fresh_config_base()
-        if not isinstance(disk, dict):
-            disk = config_data
+        if disk is None:
+            return jsonify({"success": False, "code": 4, "message": "读取配置失败，请稍后重试"}), 503
         disk.setdefault("tasklist", []).append(request_data)
         config_data = disk
         Config.write_json(CONFIG_PATH, config_data)
@@ -1076,13 +1185,14 @@ def add_task():
 
 def run_python(args):
     logging.info(">>> 定时运行任务")
-    if not _run_start("schedule", "定时任务"):
+    run_id = _run_start("schedule", "定时任务")
+    if run_id is None:
         logging.warning(">>> 已有任务正在运行，跳过这次定时执行")
         return
     try:
         _do_run_python(args)
     finally:
-        _run_end()
+        _run_end(run_id)
 
 
 def _do_run_python(args):

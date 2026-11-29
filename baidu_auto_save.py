@@ -207,6 +207,8 @@ class MagicRename:
         self.dir_filename_dict = {}
         self._is_exists_cache = {}
         self._compiled_exists = {}
+        self._exists_indexes = {}
+        self._exists_list_seq = 0
 
     def set_taskname(self, taskname):
         """设置任务名称"""
@@ -228,6 +230,7 @@ class MagicRename:
         # 预处理替换变量
         for key, p_list in self.magic_variable.items():
             if key in replace:
+                match = None
                 # 正则类替换变量
                 if p_list and isinstance(p_list, list):
                     for p in p_list:
@@ -268,7 +271,7 @@ class MagicRename:
                 name = name.replace(keyword, f"_{i:02d}_")  # 替换为数字，方便排序
         return name
 
-    def sort_file_list(self, file_list, dir_filename_dict={}):
+    def sort_file_list(self, file_list, dir_filename_dict=None):
         """文件列表统一排序，给{I+}赋值"""
         filename_list = [
             # 强制加入`文件修改时间`字段供排序，效果：1无可排序字符时则按修改时间排序，2和目录已有文件重名时始终在其后
@@ -333,27 +336,55 @@ class MagicRename:
                     )
             # print(f"filename_list: {self.filename_list}")
 
+    def _filename_index(self, filename_list):
+        """每个目录列表只建一次索引；保留引用避免 id 复用，最多缓存 128 个目录"""
+        if not isinstance(filename_list, (list, tuple)):
+            filename_list = tuple(filename_list)
+        list_id = id(filename_list)
+        entry = self._exists_indexes.get(list_id)
+        if entry is not None and entry[0] is filename_list and entry[1] == len(filename_list):
+            return entry[2], entry[3]
+        names = tuple(filename_list)
+        stem_pairs = tuple((os.path.splitext(name)[0], name) for name in names)
+        index = (names, set(names), stem_pairs, {stem for stem, _ in stem_pairs})
+        if len(self._exists_indexes) >= 128:
+            self._exists_indexes.pop(next(iter(self._exists_indexes)))
+        self._exists_list_seq += 1
+        token = self._exists_list_seq
+        self._exists_indexes[list_id] = (filename_list, len(names), index, token)
+        return index, token
+
     def is_exists(self, filename, filename_list, ignore_ext=False):
         """判断文件是否存在，处理忽略扩展名；大目录用集合索引加速"""
         if ignore_ext:
             filename = os.path.splitext(filename)[0]
-        key = (filename, bool(ignore_ext), tuple(filename_list))
+        index, list_token = self._filename_index(filename_list)
+        names, name_set, stem_pairs, stem_set = index
+        key = (filename, bool(ignore_ext), list_token)
         cached = self._is_exists_cache.get(key)
         if cached is not None or key in self._is_exists_cache:
             return cached
         if "{I" not in filename:
-            names = (os.path.splitext(f)[0] for f in filename_list) if ignore_ext else filename_list
-            found = filename if filename in set(names) else None
+            found = filename if filename in (stem_set if ignore_ext else name_set) else None
         else:
             magic_i = re.search(r"\{I+\}", filename).group()
-            compiled = self._compiled_exists.get(filename)
-            if compiled is None:
+            compiled_entry = self._compiled_exists.get(filename)
+            if compiled_entry is None:
                 width = magic_i.count("I")
                 prefix, suffix = filename.split(magic_i, 1)
-                digits = len(prefix) + width
-                compiled = re.compile("^" + re.escape(prefix) + "[0-9]{" + str(width) + "}" + re.escape(suffix))
-                self._compiled_exists[filename] = compiled
-            found = next((name for name in filename_list if len(name) >= digits and compiled.match(name)), None)
+                min_len = len(prefix) + width
+                compiled = re.compile(
+                    "^" + re.escape(prefix) + "[0-9]{" + str(width) + "}" + re.escape(suffix) + "$"
+                )
+                compiled_entry = (compiled, min_len)
+                self._compiled_exists[filename] = compiled_entry
+            compiled, min_len = compiled_entry
+            candidates = stem_pairs if ignore_ext else ((name, name) for name in names)
+            found = next(
+                (candidate for candidate, _original in candidates
+                 if len(candidate) >= min_len and compiled.match(candidate)),
+                None,
+            )
         if len(self._is_exists_cache) >= 512:
             self._is_exists_cache.clear()
         self._is_exists_cache[key] = found
@@ -377,6 +408,7 @@ class Baidu:
         self.savepath_cache = {}
         self._ls_cache = {}
         self._share_cache = {}
+        self._submitted_keys = set()
         try:
             self._prefetch_workers = max(0, int(os.environ.get("PREFETCH_WORKERS", "3")))
         except Exception:
@@ -456,7 +488,8 @@ class Baidu:
         return "bdpan"
 
     def _run(self, args, timeout=120):
-        cmd = [self._bdpan_bin()] + args
+        # bdpan 每次调用默认可能检查更新并打印提示；业务调用不需要，关掉可减少网络等待和噪声
+        cmd = [self._bdpan_bin(), "--no-check-update"] + list(args)
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except FileNotFoundError:
@@ -898,11 +931,25 @@ class Baidu:
 
 
     # ---------- 转存后操作 ----------
+    def _invalidate_local_cache(self, rel_paths, include_self=True):
+        """本地目录内容变化后，丢弃受影响的列表缓存"""
+        for raw in rel_paths or []:
+            rel = self.norm_savepath(raw)
+            if not rel:
+                continue
+            parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            self._ls_cache.pop(parent, None)
+            if include_self:
+                for key in list(self._ls_cache):
+                    if key == rel or key.startswith(rel + "/"):
+                        self._ls_cache.pop(key, None)
+
     def rename_file(self, savepath_rel, old_name, new_name):
         rel = self.norm_savepath(savepath_rel).strip("/")
         src = f"{rel}/{old_name}" if rel else old_name
         ret = self._run(["rename", src, new_name, "--json"])
         if ret.get("_ok") and ret.get("errno", 0) in (None, 0):
+            self._ls_cache.pop(rel, None)
             return True, ret
         return False, ret
 
@@ -916,6 +963,7 @@ class Baidu:
             return {"code": 1, "message": str(ret.get("_err", "删除调用失败"))[:300]}
         if ret.get("errno") not in (None, 0):
             return {"code": 1, "message": json.dumps(ret, ensure_ascii=False)[:300]}
+        self._invalidate_local_cache(paths)
         return {"code": 0, "message": f"已删除 {len(paths)} 项"}
 
     def get_auth_url(self):
@@ -944,7 +992,7 @@ class Baidu:
             return {"ok": False, "err": "授权码为空"}
         try:
             pr = subprocess.run(
-                [self._bdpan_bin(), "login", "--set-code-stdin", "--accept-disclaimer", "--json"],
+                [self._bdpan_bin(), "--no-check-update", "login", "--set-code-stdin", "--accept-disclaimer", "--json"],
                 input=(code + "\n"), capture_output=True, text=True, timeout=120)
         except FileNotFoundError:
             return {"ok": False, "err": "未找到 bdpan"}
@@ -1027,8 +1075,7 @@ class Baidu:
                 f"《{task['taskname']}》：{ban}"
                 f"（已超过 {self.SHARE_BAN_RETRY_SECONDS // 3600} 小时，重新检查一次）"
             )
-            task.pop("shareurl_ban", None)
-            task.pop("shareurl_ban_at", None)
+            # 先保留旧标记：只有根目录列表成功时才清除，网络/限流/授权失败不能误判为恢复
         url, pwd, url_subdir = self.extract_share(task.get("shareurl", ""), task.get("pwd", ""))
         if not url:
             return None
@@ -1038,7 +1085,18 @@ class Baidu:
         except Exception:
             size = len(updated_tree.nodes) - 1 if hasattr(updated_tree, "nodes") else 0
         if size > 0:
-            self.do_rename(updated_tree)
+            ready = self.wait_for_items(updated_tree)
+            if ready is not None:
+                missing = sum(
+                    1 for node in updated_tree.all_nodes()
+                    if isinstance(node.data, dict)
+                    and node.data.get("file_name_re")
+                    and node.data["file_name_re"] != node.data.get("file_name")
+                    and ((node.data.get("path") or "").rsplit("/", 1)[0], node.data.get("file_name")) not in ready
+                )
+                if missing:
+                    print(f"⚠️ {missing} 个文件尚未出现在目标目录，本次跳过其重命名")
+            self.do_rename(updated_tree, ready=ready)
             print()
             add_notify(f"✅《{task['taskname']}》添加追更：\n{updated_tree}")
             return updated_tree
@@ -1224,18 +1282,35 @@ class Baidu:
         if not to_transfer:
             return tree
         # 目录不同于夸克需要 fid_token：直接按 fsid 转
-        fsids = [x["fsid"] for x in to_transfer if x.get("fsid")]
-        if not fsids:
+        all_pairs = [(str(x["fsid"]), x) for x in to_transfer if x.get("fsid")]
+        if not all_pairs:
             print("⚠️ 没有可用 fsid，跳过转存")
             return tree
+        if len(all_pairs) != len(to_transfer):
+            print(f"⚠️ {len(to_transfer) - len(all_pairs)} 项缺少 fsid，已跳过")
+        pairs = [
+            (fsid, item) for fsid, item in all_pairs
+            if (share_url, fsid, savepath_rel) not in self._submitted_keys
+        ]
+        if len(pairs) != len(all_pairs):
+            print(f"⏭️ {len(all_pairs) - len(pairs)} 项本轮已提交，跳过重复转存")
+        if not pairs:
+            return tree
+
+        def mark_submitted(batch):
+            for fsid, _item in batch:
+                self._submitted_keys.add((share_url, fsid, savepath_rel))
+
         err_msg = None
-        ok_count = 0
+        saved_items = []
         BATCH = 50
-        for i in range(0, len(fsids), BATCH):
-            batch = fsids[i:i+BATCH]
-            tr = self.transfer_select(share_url, batch, pwd, savepath_rel)
+        for i in range(0, len(pairs), BATCH):
+            batch = pairs[i:i + BATCH]
+            batch_fsids = [fsid for fsid, _item in batch]
+            tr = self.transfer_select(share_url, batch_fsids, pwd, savepath_rel)
             if tr.get("ok"):
-                ok_count += len(batch)
+                mark_submitted(batch)
+                saved_items.extend(item for _fsid, item in batch)
                 print(f"转存已提交 {len(batch)} 项 → {self.show_path(savepath_rel)}")
                 time.sleep(5)
             else:
@@ -1244,31 +1319,83 @@ class Baidu:
                 if "13071" in str(err_msg):
                     print("⏳ 有其他转存任务进行中，等待 5 分钟后继续…")
                     time.sleep(300)
-                    tr2 = self.transfer_select(share_url, batch, pwd, savepath_rel)
+                    tr2 = self.transfer_select(share_url, batch_fsids, pwd, savepath_rel)
                     if tr2.get("ok"):
-                        ok_count += len(batch)
+                        mark_submitted(batch)
+                        saved_items.extend(item for _fsid, item in batch)
                         err_msg = None
                         time.sleep(5)
                 elif "13072" in str(err_msg) or "13073" in str(err_msg):
                     print("⚠️ 达到单次转存数量上限，改逐个转存…")
-                    for single in batch:
-                        trs = self.transfer_select(share_url, [single], pwd, savepath_rel)
+                    for fsid, item in batch:
+                        trs = self.transfer_select(share_url, [fsid], pwd, savepath_rel)
                         if trs.get("ok"):
-                            ok_count += 1
+                            mark_submitted([(fsid, item)])
+                            saved_items.append(item)
                             time.sleep(3)
                         else:
                             err_msg = trs.get("err", err_msg)
                             break
-        if err_msg and ok_count == 0:
-            add_notify(f"❌《{task['taskname']}》转存失败：{err_msg}\n")
+        if not saved_items:
+            add_notify(f"❌《{task['taskname']}》转存失败：{err_msg or '没有成功提交的转存项'}\n")
             return tree
-        # 5. 建树（转存是异步的，这里以提交为准；重命名在 do_rename 里按目标目录实际文件做）
-        for item in to_transfer:
+        if err_msg:
+            print(f"⚠️ 部分转存失败，仅记录成功提交的 {len(saved_items)} 项：{err_msg}")
+        # 5. 建树：只包含确认提交成功的项，避免失败项进入后续重命名
+        for item in saved_items:
             icon = self._get_file_icon(item)
             tree.create_node(f"{icon}{item.get('file_name_re', item['file_name'])}", f"fid:{item.get('fsid')}", parent=root_id, data={"file_name": item["file_name"], "file_name_re": item.get("file_name_re", item["file_name"]), "fsid": item.get("fsid"), "path": f"{savepath_rel}/{item.get('file_name_re', item['file_name'])}", "is_dir": item["dir"]})
         return tree
 
-    def do_rename(self, tree, node_id=None):
+    def wait_for_items(self, tree, timeout=None):
+        """转存是异步的：轮询目标目录，确认提交的文件/目录真实出现。
+
+        返回 {(save_dir, expected_name), ...}；重命名文件使用旧文件名作为 expected_name。
+        未改名的文件和目录也会等待并刷新缓存，避免后续同目标任务重复转存。
+        """
+        try:
+            nodes = tree.all_nodes()
+        except Exception:
+            return set()
+        groups = {}
+        for node in nodes:
+            data = node.data or {}
+            if not isinstance(data, dict):
+                continue
+            expected = data.get("file_name")
+            if not expected:
+                continue
+            path = data.get("path") or ""
+            save_dir = path.rsplit("/", 1)[0] if "/" in path else ""
+            groups.setdefault(save_dir, set()).add(expected)
+        if not groups:
+            return set()
+        if timeout is None:
+            try:
+                timeout = int(os.environ.get("RENAME_WAIT_SECONDS", "120"))
+            except Exception:
+                timeout = 120
+        timeout = max(0, int(timeout))
+        deadline = time.time() + timeout
+        ready = set()
+        while groups and time.time() < deadline:
+            for save_dir in list(groups):
+                rd = self.ls_dir(save_dir)
+                if not rd.get("ok"):
+                    continue
+                names = {x.get("file_name") for x in rd.get("list", [])}
+                self._ls_cache[save_dir] = rd.get("list", [])
+                found = groups[save_dir] & names
+                for name in found:
+                    ready.add((save_dir, name))
+                groups[save_dir] -= found
+                if not groups[save_dir]:
+                    groups.pop(save_dir, None)
+            if groups:
+                time.sleep(3)
+        return ready
+
+    def do_rename(self, tree, node_id=None, ready=None):
         # 遍历所有节点：子目录里转存的文件也要按正则改名（之前只看根节点直接子节点）
         try:
             nodes = tree.all_nodes()
@@ -1280,6 +1407,8 @@ class Baidu:
                 continue
             if file.get("file_name_re") and file["file_name_re"] != file.get("file_name"):
                 save_dir = (file.get("path") or "").rsplit("/", 1)[0] if "/" in (file.get("path") or "") else ""
+                if ready is not None and (save_dir, file.get("file_name")) not in ready:
+                    continue
                 ok, ret = self.rename_file(save_dir, file["file_name"], file["file_name_re"])
                 print(f"重命名：{file['file_name']} → {file['file_name_re']}")
                 if not ok:
@@ -1434,6 +1563,41 @@ def format_duration(seconds):
     return f"{h} 小时 {m} 分"
 
 
+def task_identity(task):
+    """手动子任务回写时使用的稳定身份：同名、同链接、同保存路径"""
+    if not isinstance(task, dict):
+        return None
+    name = str(task.get("taskname") or "").strip()
+    url = str(task.get("shareurl") or "").strip()
+    if not name or not url:
+        return None
+    return name, url, Baidu.norm_savepath(task.get("savepath", ""))
+
+
+def merge_task_ban_flags(disk_tasks, run_tasks):
+    """把手动子任务运行产生的失效标记合并回完整任务列表，按复合身份匹配"""
+    disk_tasks = [x for x in (disk_tasks or []) if isinstance(x, dict)]
+    by_identity = {}
+    for item in disk_tasks:
+        key = task_identity(item)
+        if key is not None:
+            by_identity.setdefault(key, []).append(item)
+    for x in run_tasks or []:
+        key = task_identity(x)
+        matches = by_identity.get(key) if key is not None else None
+        if not matches:
+            continue
+        o = matches.pop(0)  # 同链接可配置多个任务，每个磁盘任务最多消费一次
+        if x.get("shareurl_ban"):
+            o["shareurl_ban"] = x["shareurl_ban"]
+            if x.get("shareurl_ban_at") is not None:
+                o["shareurl_ban_at"] = x["shareurl_ban_at"]
+        else:
+            o.pop("shareurl_ban", None)
+            o.pop("shareurl_ban_at", None)
+    return disk_tasks
+
+
 def main():
     global CONFIG_DATA, AUTH_REQUIRED
     AUTH_REQUIRED = False
@@ -1489,19 +1653,7 @@ def main():
     if tasklist_from_env:
         try:
             disk = Config.read_json(config_path)
-            by_url = {x.get("shareurl"): x for x in disk.get("tasklist", []) if isinstance(x, dict)}
-            for x in CONFIG_DATA.get("tasklist", []):
-                o = by_url.get(x.get("shareurl"))
-                if o is None:
-                    continue
-                # 失效标记双向同步：这次跑出来失效就写回，这次能正常读取就清掉
-                if x.get("shareurl_ban"):
-                    o["shareurl_ban"] = x["shareurl_ban"]
-                    if x.get("shareurl_ban_at") is not None:
-                        o["shareurl_ban_at"] = x["shareurl_ban_at"]
-                else:
-                    o.pop("shareurl_ban", None)
-                    o.pop("shareurl_ban_at", None)
+            disk["tasklist"] = merge_task_ban_flags(disk.get("tasklist", []), CONFIG_DATA.get("tasklist", []))
             if isinstance(disk.get("tasklist"), list):
                 CONFIG_DATA["tasklist"] = disk["tasklist"]
         except Exception as e:

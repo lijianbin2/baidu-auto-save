@@ -29,16 +29,23 @@ docker compose logs -f
 cp .env.example .env  # 然后编辑 .env 设强密码
 ```
 
-## 登录（必须，容器内执行一次）
+## 登录（必须）
+
+推荐直接在 WebUI 操作：点「登录百度网盘」→ 打开百度授权页并同意 → 回页面点
+「我已完成授权」。bdpan 3.9 使用 OAuth 链接授权，不再需要粘贴授权码。
+
+也可以在容器内执行：
 
 ```bash
-docker exec -it baidu-auto-save bdpan login
+# 获取授权链接
+docker exec baidu-auto-save bdpan login --auth-confirmed --json
+# 在浏览器完成授权后，再执行一次领取结果
+docker exec baidu-auto-save bdpan login --auth-confirmed --json
+docker exec baidu-auto-save bdpan whoami --json
 ```
 
-按提示打开授权链接、把授权码粘回去即可。登录信息保存在 `./config/.bdpan/`，
-随 compose 的 `./config:/app/config` 挂载持久化，重建容器不掉登录。
-
-检查：`docker exec -it baidu-auto-save bdpan whoami`
+登录信息保存在 `./config/.bdpan/`，随 compose 的 `./config:/app/config` 挂载持久化，
+重建容器不掉登录。授权有效期 30 天，页面会显示剩余天数，剩 7 天起每天提醒；到期后需要人工重新授权一次。
 
 ## 配置
 
@@ -75,9 +82,19 @@ docker exec -it baidu-auto-save bdpan login
 | `update_subdir` | 目录名命中该正则才递归更新子目录 |
 | `ignore_extension` | `true` 则判断存在时忽略后缀 |
 
-转存是异步提交（`status=submitted`），脚本提交后会等待几秒再核对目录；
+转存是异步提交（`status=submitted`）。脚本只把确认提交成功的项计入结果；需要重命名的文件会
+轮询目标目录，等旧文件名真实出现后再改名，默认最多等 120 秒（`RENAME_WAIT_SECONDS` 可调），
+超时则跳过该文件的重命名，避免误改同名旧文件。
 百度限制：普通号单次 500 / VIP 3000 / SVIP 50000（按递归后实际文件数），
 同时只能跑一个转存任务（`13071` 会自动等 5 分钟重试一次）。
+
+## 性能/运行参数
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `PREFETCH_WORKERS` | `3` | 子目录分享/本地列表并发预取线程数，`0` 关闭 |
+| `RENAME_WAIT_SECONDS` | `120` | 异步转存后等待文件落盘并改名的最长时间 |
+| `TASK_TIMEOUT` | `1800` | 单次手动/定时运行超时，超时会杀掉整个子进程组 |
 
 ## 定时
 
@@ -99,6 +116,16 @@ config/              配置+登录持久化（自动备份到网盘 `_backup/`�
 plugins/             可选插件
 ```
 
+## 测试
+
+```bash
+python3 tests/test_core.py
+python3 tests/test_web.py
+```
+
+测试覆盖转存部分失败、异步落盘后改名、失效标记保留、缓存失效、重复链接任务、
+运行超时/并发状态、配置校验、云端恢复凭据保护等回归场景，不访问真实网盘。
+
 ## 声明
 
 个人学习使用，数据来自百度网盘官方接口；请勿用于非法用途，注意账号安全。
@@ -108,7 +135,8 @@ plugins/             可选插件
 管理页 `http://IP:5006` 只有一个页面：上方是百度账号与定时规则，下方是任务列表。
 任务操作（新建/重命名自动填充/正则处理预览/分享与保存目录浏览/立即执行/粘贴板导入导出）
 与原版 QAS 一致。百度账号支持网页一键登录：点「登录百度网盘」→ 去百度授权 →
-粘回授权码完成，全程不用敲命令。
+完成授权后点「我已完成授权」，全程不用敲命令。运行期间页面会显示状态并禁用保存/运行按钮，
+避免配置被子进程回写覆盖。
 
 相对原版 QAS 精简掉的部分（百度版用不上）：魔法匹配管理、API Token 展示、
 资源搜索（CloudSaver/PanSou）、插件管理页。
