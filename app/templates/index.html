@@ -624,8 +624,8 @@
       methods: {
         checkNewVersion() {
           this.versionTips = this.version;
-          // 只有正式版本号（vX.Y.Z）才检查更新；dev/main 构建不提示，避免出现误导的红标
-          if (!/^v\d+\.\d+\.\d+/.test(this.version || '')) return;
+          // 只有正式版本号（vX.Y.Z，不带 -dev）才检查更新；开发构建不提示
+          if (!/^v\d+\.\d+\.\d+$/.test(this.version || '')) return;
           axios.get('https://api.github.com/repos/lijianbin2/baidu-auto-save/tags')
             .then(response => {
               var tags = Array.isArray(response.data) ? response.data : [];

@@ -50,6 +50,11 @@ sys.stdout.flush()
 
 
 def get_app_ver():
+    """页面显示的版本号：只显示版本，不显示 commit
+
+    - 正式构建（tag vX.Y.Z）→ vX.Y.Z
+    - main 构建 → v<当前正式版本>-dev
+    """
     try:
         with open("build.json", "r") as f:
             build_info = json.loads(f.read())
@@ -60,10 +65,19 @@ def get_app_ver():
         BUILD_TAG = os.getenv("BUILD_TAG", "")
     if BUILD_TAG[:1] == "v":
         return BUILD_TAG
-    elif BUILD_SHA:
-        return f"{BUILD_TAG}({BUILD_SHA[:7]})"
-    else:
-        return "dev"
+    base = ""
+    here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
+    for path in ("VERSION", os.path.join(here, "..", "VERSION")):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                base = f.read().strip()
+            if base:
+                break
+        except Exception:
+            continue
+    if not base:
+        base = "0.0.0"
+    return f"v{base}-dev"
 
 
 # 文件路径
