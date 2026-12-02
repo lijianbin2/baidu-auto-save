@@ -59,6 +59,7 @@ EOF
 fi
 
 cat > docker-compose.yml <<EOF
+name: ${COMPOSE_PROJECT_NAME}
 services:
   baidu-auto-save:
     image: ${IMAGE}
