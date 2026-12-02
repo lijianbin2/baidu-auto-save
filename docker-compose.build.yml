@@ -1,0 +1,5 @@
+name: baidu-auto-save
+# 开发者用：从当前源码构建镜像（等价于 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build）
+services:
+  baidu-auto-save:
+    build: .

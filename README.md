@@ -5,7 +5,7 @@
 自托管、单容器、无第三方服务器，配置和登录态都在你自己的机器上。
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Docker](https://img.shields.io/badge/docker-compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+[![Docker](https://img.shields.io/badge/docker-compose%20%C2%B7%20ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/lijianbin2/baidu-auto-save/pkgs/container/baidu-auto-save)
 [![Python](https://img.shields.io/badge/python-3.13-3776AB?logo=python&logoColor=white)](requirements.txt)
 [![GitHub stars](https://img.shields.io/github/stars/lijianbin2/baidu-auto-save?style=social)](https://github.com/lijianbin2/baidu-auto-save/stargazers)
 
@@ -46,12 +46,58 @@
 
 ## 快速开始
 
+只需要一台装了 Docker 的机器（NAS、小主机、VPS 都行），**不需要 clone 仓库**。
+
+### 方式一：一条命令（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lijianbin2/baidu-auto-save/main/install.sh | sh
+```
+
+脚本会：检查 Docker → 生成随机面板密码 → 拉取镜像 → 启动容器 → 打印访问地址。
+装完访问 `http://你的IP:5006` 即可。
+
+自定义目录和端口：
+
+```bash
+PORT=8080 sh install.sh /opt/baidu-auto-save
+```
+
+### 方式二：docker compose
+
+```bash
+mkdir baidu-auto-save && cd baidu-auto-save
+curl -fsSL https://raw.githubusercontent.com/lijianbin2/baidu-auto-save/main/docker-compose.yml -o docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/lijianbin2/baidu-auto-save/main/.env.example -o .env
+# 编辑 .env 改掉 admin123
+docker compose up -d
+```
+
+### 方式三：docker run
+
+```bash
+docker run -d --name baidu-auto-save --restart unless-stopped \
+  -p 5006:5006 \
+  -e WEBUI_USERNAME=admin -e WEBUI_PASSWORD=换成你的强密码 \
+  -v "$PWD/config:/app/config" \
+  ghcr.io/lijianbin2/baidu-auto-save:latest
+```
+
+### 方式四：从源码构建（改代码用）
+
 ```bash
 git clone https://github.com/lijianbin2/baidu-auto-save.git
 cd baidu-auto-save
 cp .env.example .env      # 改掉默认账号密码
-docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
+
+镜像支持 `linux/amd64` 和 `linux/arm64`（群晖、威联通、树莓派、甲骨文 ARM 小鸡均可）。
+群晖可以在「Container Manager → 项目」里直接粘贴 `docker-compose.yml` 内容；
+Portainer 选「Stacks」贴同一份内容即可。
+
+> 升级：`docker compose pull && docker compose up -d`，配置在 `./config` 里不会丢。
+> 首次启动后仍需在页面里完成一次百度网盘授权，见下一节。
 
 打开 `http://你的IP:5006`，用 `.env` 里的账号登录。
 

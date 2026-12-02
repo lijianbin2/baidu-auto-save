@@ -1,7 +1,7 @@
 name: baidu-auto-save
 services:
   baidu-auto-save:
-    build: .
+    image: ghcr.io/lijianbin2/baidu-auto-save:latest
     container_name: baidu-auto-save
     network_mode: bridge
     ports:
