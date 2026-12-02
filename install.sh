@@ -37,10 +37,8 @@ cd "$DIR"
 INSTALL_DIR="$(pwd)"
 
 # 用安装路径生成独立 compose 项目名，避免同机多次安装互相顶掉容器
-if [ -z "${COMPOSE_PROJECT_NAME:-}" ]; then
-  COMPOSE_PROJECT_NAME="bas$(printf '%s' "$INSTALL_DIR" | cksum | cut -d' ' -f1)"
-fi
-export COMPOSE_PROJECT_NAME
+PROJECT="${COMPOSE_PROJECT_NAME:-bas$(printf '%s' "$INSTALL_DIR" | cksum | cut -d' ' -f1)}"
+export COMPOSE_PROJECT_NAME="$PROJECT"
 
 if [ -f .env ]; then
   say "✔ 检测到已有 .env，沿用原密码（如需重设请编辑 .env 后重启容器）"
@@ -59,7 +57,7 @@ EOF
 fi
 
 cat > docker-compose.yml <<EOF
-name: ${COMPOSE_PROJECT_NAME}
+name: ${PROJECT}
 services:
   baidu-auto-save:
     image: ${IMAGE}
