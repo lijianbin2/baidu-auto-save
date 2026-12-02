@@ -92,7 +92,8 @@ cp .env.example .env      # 改掉默认账号密码
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-镜像支持 `linux/amd64` 和 `linux/arm64`（群晖、威联通、树莓派、甲骨文 ARM 小鸡均可）。
+镜像支持 `linux/amd64`（群晖、威联通、VPS、小主机均可）。因为百度官方只提供 x86_64 的 `bdpan`，
+ARM 设备（树莓派、甲骨文 ARM 等）暂时无法运行。
 群晖可以在「Container Manager → 项目」里直接粘贴 `docker-compose.yml` 内容；
 Portainer 选「Stacks」贴同一份内容即可。
 
