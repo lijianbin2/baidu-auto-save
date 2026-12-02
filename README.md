@@ -188,6 +188,24 @@ plugins/             可选插件（与夸克版接口一致）
 tests/               回归测试
 ```
 
+## 版本与发布
+
+版本号**不随每次提交变化**。规则：
+
+- 日常修复、小优化只进 `main` 和 [CHANGELOG](CHANGELOG.md) 的「未发布」，不单独发版本
+- 只有成批的功能级改动、破坏性变更或重要修复，才升版本号并发 Release
+- 升版本前必须：核心/Web 测试全过 → 部署 → 线上观察 24 小时无异常
+- 版本语义：破坏性变更升 `major`，新功能升 `minor`，只有修复升 `patch`（且合并发布，不逐条打 tag）
+
+镜像标签说明：
+
+| 标签 | 含义 |
+|---|---|
+| `latest` | `main` 最新可运行版本，可能领先于正式版本；一键脚本默认用它 |
+| `1.0`、`1.0.0` | 对应正式版本，发布后不再移动，适合想锁定版本的人 |
+
+想锁定版本就把 compose 里的 `:latest` 换成具体版本号。
+
 ## English
 
 Self-hosted auto-transfer for Baidu Netdisk share links. Watches your share links on a schedule,

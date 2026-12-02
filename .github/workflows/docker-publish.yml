@@ -1,5 +1,7 @@
 name: docker-publish
 
+# 只在正式发版（打 v* tag）或手动触发时构建镜像。
+# 日常提交不会更新 latest，避免每改一行就产生一个"新版本"。
 on:
   push:
     tags:
