@@ -29,6 +29,11 @@ RUN ARCH=$(uname -m) \
 
 COPY . /app
 
+# 版本号写进镜像，页面侧栏显示真实版本而不是 dev
+ARG BUILD_SHA=""
+ARG BUILD_TAG=""
+RUN printf '{"BUILD_SHA":"%s","BUILD_TAG":"%s"}\n' "$BUILD_SHA" "$BUILD_TAG" > /app/build.json
+
 EXPOSE 5006
 CMD ["python", "./app/run.py"]
 

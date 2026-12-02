@@ -624,9 +624,13 @@
       methods: {
         checkNewVersion() {
           this.versionTips = this.version;
+          // 只有正式版本号（vX.Y.Z）才检查更新；dev/main 构建不提示，避免出现误导的红标
+          if (!/^v\d+\.\d+\.\d+/.test(this.version || '')) return;
           axios.get('https://api.github.com/repos/lijianbin2/baidu-auto-save/tags')
             .then(response => {
-              latestVersion = response.data[0].name;
+              var tags = Array.isArray(response.data) ? response.data : [];
+              if (!tags.length || !tags[0].name) return;
+              var latestVersion = tags[0].name;
               console.log(`检查版本：当前 ${this.version} 最新 ${latestVersion}`);
               if (latestVersion != this.version) {
                 this.versionTips += ` <sup><span class="position-absolute badge badge-pill badge-danger">${latestVersion}</span></sup>`;

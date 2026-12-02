@@ -5,3 +5,4 @@ config/baidu_config.json
 .env
 *.bak
 *.bak-*
+build.json
