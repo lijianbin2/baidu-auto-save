@@ -34,6 +34,13 @@ fi
 # ---------- 准备目录与配置 ----------
 mkdir -p "$DIR/config"
 cd "$DIR"
+INSTALL_DIR="$(pwd)"
+
+# 用安装路径生成独立 compose 项目名，避免同机多次安装互相顶掉容器
+if [ -z "${COMPOSE_PROJECT_NAME:-}" ]; then
+  COMPOSE_PROJECT_NAME="bas$(printf '%s' "$INSTALL_DIR" | cksum | cut -d' ' -f1)"
+fi
+export COMPOSE_PROJECT_NAME
 
 if [ -f .env ]; then
   say "✔ 检测到已有 .env，沿用原密码（如需重设请编辑 .env 后重启容器）"
@@ -88,10 +95,10 @@ say ""
 say "=============================================="
 say " 部署完成"
 say " 面板地址：http://${IP}:${PORT}"
-say " 账号密码：见 ${DIR}/.env"
+say " 账号密码：见 ${INSTALL_DIR}/.env"
 say ""
 say " 下一步：打开面板 → 点「登录百度网盘」→ 浏览器授权 → 回页面点「我已完成授权」"
-say " 目录：$(pwd)"
+say " 目录：${INSTALL_DIR}"
 say "=============================================="
 say ""
 say "常用命令："
