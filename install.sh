@@ -52,11 +52,9 @@ EOF
 fi
 
 cat > docker-compose.yml <<EOF
-name: baidu-auto-save
 services:
   baidu-auto-save:
     image: ${IMAGE}
-    container_name: baidu-auto-save
     ports:
       - "${PORT}:5006"
     env_file:
