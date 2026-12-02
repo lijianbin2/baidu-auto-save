@@ -9,8 +9,6 @@
 [![Python](https://img.shields.io/badge/python-3.13-3776AB?logo=python&logoColor=white)](requirements.txt)
 [![GitHub stars](https://img.shields.io/github/stars/lijianbin2/baidu-auto-save?style=social)](https://github.com/lijianbin2/baidu-auto-save/stargazers)
 
-![WebUI 截图](docs/screenshot-1.png)
-
 > 界面和操作逻辑移植自 [Cp0204/quark-auto-save](https://github.com/Cp0204/quark-auto-save)（夸克网盘版），
 > 本项目把网盘层换成百度网盘，并针对 `bdpan` CLI 重写了授权、转存、改名和错误处理。
 > **无需自备 AppKey**：复用 `bdpan` 自带 OAuth 授权，授权一次可用 30 天。
@@ -41,8 +39,6 @@
 | 推送通知 | PushPlus → 微信，成功/失败/授权到期都会通知 |
 | 云端备份 | 配置自动备份到网盘 `_backup/`，保留最近 5 份，换机可一键恢复 |
 | 登录态持久 | 授权信息在 `config/.bdpan/`，重建容器不掉登录 |
-
-![任务列表](docs/screenshot-2.png)
 
 ## 快速开始
 
