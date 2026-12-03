@@ -840,12 +840,12 @@ def cloud_backup_status():
         if not backs:
             return {"exists": False, "dir": remote_dir, "count": 0, "list": []}
         backups = [
-            {"name": b["name"], "mtime": b["mtime"], "size": b["size"], "latest": i == 0}
+            {"name": b.get("name", ""), "mtime": b.get("mtime", ""), "size": b.get("size"), "latest": i == 0}
             for i, b in enumerate(backs)
         ]
         return {"exists": True, "dir": remote_dir, "count": len(backs),
-                "latest": backs[0]["name"], "mtime": backs[0]["mtime"], "size": backs[0]["size"],
-                "list": backups}
+                "latest": backs[0].get("name", ""), "mtime": backs[0].get("mtime", ""),
+                "size": backs[0].get("size"), "list": backups}
     except Exception as e:
         return {"exists": False, "error": str(e)[:200], "list": []}
 

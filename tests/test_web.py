@@ -153,6 +153,68 @@ def test_request_validation_update_and_restore():
         assert isinstance(restored["schedule"], dict)
 
 
+def test_cloud_backup_list_and_restore_by_name():
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = os.path.join(td, "config.json")
+        base = {
+            "webui": {"username": "admin", "password": "pw"},
+            "tasklist": [{"taskname": "Now", "shareurl": "https://pan.baidu.com/s/now", "savepath": "/now"}],
+            "crontab": "0 */4 * * *",
+            "schedule": {"mode": "hours", "every": 4, "at": "08:00"},
+            "magic_regex": {},
+        }
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        R.CONFIG_PATH = cfg_path
+        R.config_data = json.loads(json.dumps(base))
+        client = R.app.test_client()
+        token = R.get_login_token()
+
+        backups = [
+            {"remote": "_backup/new.json", "name": "new.json", "mtime": "2026-12-03T20:02:31+08:00", "size": 6922},
+            {"remote": "_backup/old.json", "name": "old.json", "mtime": "2026-12-03T00:19:41+08:00", "size": 6912},
+        ]
+        with patch.object(R, "_cloud_list_backups", return_value=backups):
+            resp = client.post(f"/cloud_backup?token={token}", json={"action": "status"})
+            assert resp.status_code == 200
+            data = resp.get_json()["data"]
+            assert data["count"] == 2
+            assert [b["name"] for b in data["list"]] == ["new.json", "old.json"]
+            assert data["list"][0]["latest"] is True and data["list"][1]["latest"] is False
+            assert data["latest"] == "new.json" and data["mtime"].startswith("2026-12-03T20:02")
+
+        old = {
+            "tasklist": [{"taskname": "Old", "shareurl": "https://pan.baidu.com/s/old", "savepath": "/old"}],
+            "crontab": "0 */4 * * *",
+            "magic_regex": {},
+        }
+        picked = {}
+
+        def fake_download(account, remote):
+            picked["remote"] = remote
+            return old, ""
+
+        with patch.object(R, "_cloud_list_backups", return_value=backups), \
+             patch.object(R, "_cloud_download_json", side_effect=fake_download), \
+             patch.object(R, "reload_tasks", return_value=True):
+            resp = client.post(f"/cloud_backup?token={token}",
+                               json={"action": "restore", "name": "old.json"})
+            assert resp.get_json()["success"], resp.get_json()
+        assert picked["remote"] == "_backup/old.json"
+        restored = json.load(open(cfg_path, encoding="utf-8"))
+        assert restored["tasklist"][0]["taskname"] == "Old"
+
+        # 不存在的名字必须拒绝，且不能改动当前配置
+        before = open(cfg_path, encoding="utf-8").read()
+        with patch.object(R, "_cloud_list_backups", return_value=backups), \
+             patch.object(R, "_cloud_download_json") as download:
+            resp = client.post(f"/cloud_backup?token={token}",
+                               json={"action": "restore", "name": "../../etc/passwd"})
+            assert not resp.get_json()["success"]
+            download.assert_not_called()
+        assert open(cfg_path, encoding="utf-8").read() == before
+
+
 def test_manual_timeout_cleans_state():
     with tempfile.TemporaryDirectory() as td:
         script = os.path.join(td, "sleep.py")
@@ -240,6 +302,7 @@ if __name__ == "__main__":
         test_custom_cron_roundtrip,
         test_share_browse_skips_regex_preview_unless_requested,
         test_request_validation_update_and_restore,
+        test_cloud_backup_list_and_restore_by_name,
         test_manual_timeout_cleans_state,
         test_scheduled_paths_with_spaces_and_timeout,
         test_manual_disconnect_kills_child,
