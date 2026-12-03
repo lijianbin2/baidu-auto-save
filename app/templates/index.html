@@ -1112,13 +1112,19 @@
             });
         },
         // 云端备份概况：份数 + 最新时间，用于说明文字
-        fetchBackupInfo() {
+        fetchBackupInfo(retry = 0) {
           axios.post('/cloud_backup', { action: 'status' })
             .then(response => {
               const data = (response.data && response.data.data) || {};
               this.backupInfo = { count: data.count || 0, latest: data.latest || '', mtime: data.mtime || '' };
+              // 页面刚打开时可能正好在重启/网络抖动，没拿到就再试两次
+              if (!this.backupInfo.count && retry < 2) {
+                setTimeout(() => this.fetchBackupInfo(retry + 1), 5000);
+              }
             })
-            .catch(() => {});
+            .catch(() => {
+              if (retry < 2) setTimeout(() => this.fetchBackupInfo(retry + 1), 5000);
+            });
         },
         // 列出云端备份，让用户选一份再恢复
         openRestorePicker() {
