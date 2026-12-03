@@ -194,7 +194,7 @@
               </div>
             </div>
             <p class="text-muted small mb-0">
-              上次备份：{{ formData.cloud_backup.last_backup || '从未备份' }}<span v-if="cloudBackupMsg">　{{ cloudBackupMsg }}</span><br>
+              上次备份：{{ formData.cloud_backup.last_backup || '从未备份' }}<span v-if="backupInfo.count">（云端最新 {{ formatBackupTime({mtime: backupInfo.mtime, name: backupInfo.latest}) }}，共 {{ backupInfo.count }} 份）</span><br>
               备份目录：网盘「我的应用数据/bdpan/{{ formData.cloud_backup.dir || '_backup' }}」，保留最近 5 份。<br>
               每次保存、添加任务、定时转存结束后都会自动备份；绿色按钮 = 立即备份，黄色按钮 = 选择一份恢复。
             </p>
@@ -614,6 +614,7 @@
         shareDebounce: null,
         activeSection: 'section-config',
         restoreState: { loading: false, list: [], selected: '', error: '' },
+        backupInfo: { count: 0, latest: '', mtime: '' },
         runState: { running: false, kind: "", task: "", elapsed: 0 },
         checkingUrls: {},
         checkedAt: {},
@@ -659,6 +660,7 @@
       mounted() {
         this.fetchData();
         this.fetchAccountInfo();
+        this.fetchBackupInfo();
         this.checkNewVersion();
         $('[data-toggle="tooltip"]').tooltip();
         document.addEventListener('keydown', this.handleKeyDown);
@@ -1108,6 +1110,15 @@
               this.showToast('请求失败', 'error');
               this.cloudBackupMsg = '请求失败';
             });
+        },
+        // 云端备份概况：份数 + 最新时间，用于说明文字
+        fetchBackupInfo() {
+          axios.post('/cloud_backup', { action: 'status' })
+            .then(response => {
+              const data = (response.data && response.data.data) || {};
+              this.backupInfo = { count: data.count || 0, latest: data.latest || '', mtime: data.mtime || '' };
+            })
+            .catch(() => {});
         },
         // 列出云端备份，让用户选一份再恢复
         openRestorePicker() {
