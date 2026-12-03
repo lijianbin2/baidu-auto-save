@@ -257,7 +257,7 @@
                     <label class="col-sm-2 col-form-label">分享链接</label>
                     <div class="col-sm-10">
                       <div class="input-group">
-                        <input type="text" name="shareurl[]" class="form-control" v-model="task.shareurl" placeholder="必填" @blur="changeShareurl(task)">
+                        <input type="text" name="shareurl[]" class="form-control" v-model="task.shareurl" placeholder="必填" @blur="changeShareurl(task)" @paste="onShareurlPaste(task)">
                         <div class="input-group-append" v-if="task.shareurl">
                           <button type="button" class="btn btn-outline-secondary" @click="changeShareurl(task, true)" title="重新校验分享链接"><i class="bi bi-arrow-clockwise"></i></button>
                           <button type="button" class="btn btn-outline-secondary" @click="fileSelect.selectDir=true;fileSelect.switchShare=false;fileSelect.previewRegex=false;fileSelect.sortBy='file_name';fileSelect.sortOrder='desc';showShareSelect(index)" title="选择文件夹"><i class="bi bi-folder"></i></button>
@@ -705,6 +705,14 @@
             this.showToast('任务正在运行，等它结束再保存（避免运行结果被覆盖）', 'warning');
             return Promise.resolve(false);
           }
+          // 名称是必填项：有的分享拿不到标题，别让空名字存进去（会建出奇怪目录）
+          const badIndex = (this.formData.tasklist || []).findIndex(t => (t.shareurl || '').trim() && !(t.taskname || '').trim());
+          if (badIndex >= 0) {
+            this.showToast(`第 ${badIndex + 1} 个任务还没有名称，请填一个再保存`, 'error', 6000);
+            const el = document.getElementById('collapse_' + badIndex);
+            if (el && window.$) $('#collapse_' + badIndex).collapse('show');
+            return Promise.resolve(false);
+          }
           if (this.saving) return Promise.resolve(false);
           this.saving = true;
           return axios.post('/update', this.formData)
@@ -851,6 +859,28 @@
         fillTaskname(path, name) {
           return (path || '').split('TASKNAME').join(name || '');
         },
+        // 自动填任务名时，同步把保存路径补上「/任务名」这一段
+        applyShareTitle(task, name) {
+          name = (name || '').trim();
+          if (!name) return;
+          var wasEmpty = !(task.taskname || '').trim();
+          if (wasEmpty) task.taskname = name;
+          var target = (task.taskname || '').trim() || name;
+          var path = task.savepath || '';
+          if (path.indexOf('TASKNAME') >= 0) {
+            task.savepath = this.fillTaskname(path, target).replace(/\/{2,}/g, '/');
+            return;
+          }
+          var clean = path.replace(/\/+$/, '');
+          if (!clean) {
+            task.savepath = '/' + target;
+            return;
+          }
+          var parts = clean.split('/');
+          if (parts[parts.length - 1] === target) return;
+          // 只有名字是本次自动填的，才自动补目录；用户自己改过名字时保持原目录
+          if (wasEmpty) task.savepath = clean + '/' + target;
+        },
         focusTaskname(index, task) {
           this.smart_param.index = index
           this.smart_param.origin_savepath = task.savepath
@@ -889,9 +919,21 @@
         shareKey(task) {
           return (task.shareurl || '') + '|' + (task.pwd || '');
         },
+        // 粘贴后立刻校验：不用等失焦，避免用户粘完马上点保存导致名称没填上
+        onShareurlPaste(task) {
+          setTimeout(() => {
+            if (!task.shareurl) return;
+            this.changeShareurl(task, true);
+          }, 100);
+        },
         changeShareurl(task, force = false) {
           if (!task.shareurl)
             return;
+          // 链接里带 ?pwd=xxxx 时自动填到提取码输入框，方便用户看到/修改
+          if (!task.pwd) {
+            var pm = (task.shareurl || '').match(/[?&#]pwd=([A-Za-z0-9]{4})(?:[&#]|$)/);
+            if (pm) task.pwd = pm[1];
+          }
           const url = task.shareurl;
           const pwd = task.pwd || '';
           const key = url + '|' + pwd;
@@ -905,13 +947,10 @@
           // 显式置 null：表示「用户重新检查过，旧提醒先作废」，
           // 保存时后端就不会再用磁盘里的旧失效标记把它盖回来
           this.$set(task, "shareurl_ban", null);
-          // 从URL中提取任务名
+          // 从URL中提取任务名（老版 /s/1xxx-名称 形式）
           try {
             const matches = decodeURIComponent(url).match(/\/(\w{32})-([^\/]+)$/);
-            if (matches) {
-              task.taskname = task.taskname == "" ? matches[2] : task.taskname;
-              task.savepath = this.fillTaskname(task.savepath, matches[2]);
-            }
+            if (matches) this.applyShareTitle(task, matches[2]);
           } catch (e) {
             console.error("Error decodeURIComponent:", e);
           }
@@ -945,8 +984,7 @@
               this.$set(this.checkedAt, key, Date.now());
               this.showToast(`《${task.taskname || '任务'}》${errText}`, 'warning', 6000);
             } else if (share_detail.share && share_detail.share.title) {
-              task.taskname = task.taskname == "" ? share_detail.share.title : task.taskname;
-              task.savepath = this.fillTaskname(task.savepath, share_detail.share.title);
+              this.applyShareTitle(task, share_detail.share.title);
               this.$set(task, "shareurl_ban", null);
               this.$set(this.checkedAt, key, Date.now());
             } else {
