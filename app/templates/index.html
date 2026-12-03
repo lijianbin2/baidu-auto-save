@@ -257,7 +257,7 @@
                     <label class="col-sm-2 col-form-label">分享链接</label>
                     <div class="col-sm-10">
                       <div class="input-group">
-                        <input type="text" name="shareurl[]" class="form-control" v-model="task.shareurl" placeholder="必填" @blur="changeShareurl(task)" @paste="onShareurlPaste(task)">
+                        <input type="text" name="shareurl[]" class="form-control" v-model="task.shareurl" placeholder="必填" @blur="changeShareurl(task)" @paste="onShareurlPaste(task)" @input="onShareurlInput(task)">
                         <div class="input-group-append" v-if="task.shareurl">
                           <button type="button" class="btn btn-outline-secondary" @click="changeShareurl(task, true)" title="重新校验分享链接"><i class="bi bi-arrow-clockwise"></i></button>
                           <button type="button" class="btn btn-outline-secondary" @click="fileSelect.selectDir=true;fileSelect.switchShare=false;fileSelect.previewRegex=false;fileSelect.sortBy='file_name';fileSelect.sortOrder='desc';showShareSelect(index)" title="选择文件夹"><i class="bi bi-folder"></i></button>
@@ -554,6 +554,7 @@
         configModified: false,
         saving: false,
         syncingBan: false,
+        shareDebounce: null,
         runState: { running: false, kind: "", task: "", elapsed: 0 },
         checkingUrls: {},
         checkedAt: {},
@@ -619,6 +620,7 @@
         window.removeEventListener('beforeunload', this.handleBeforeUnload);
         if (this.onWindowFocus) window.removeEventListener('focus', this.onWindowFocus);
         if (this.banTimer) clearInterval(this.banTimer);
+        if (this.shareDebounce) clearTimeout(this.shareDebounce);
         if (this.runStateTimer) clearInterval(this.runStateTimer);
       },
       methods: {
@@ -699,24 +701,42 @@
             return e.returnValue;
           }
         },
+        // 保存前补齐名称：粘链接后如果失焦/校验没赶上，这里再兜一次
+        ensureTaskNames() {
+          const pending = (this.formData.tasklist || [])
+            .filter(t => (t.shareurl || '').trim() && !(t.taskname || '').trim());
+          return pending.reduce((chain, task) => chain.then(() => axios.post('/get_share_detail', {
+            shareurl: task.shareurl,
+            pwd: task.pwd || '',
+            need_title: true
+          }).then(response => {
+            const data = (response.data && response.data.data) || {};
+            const title = (data.share && data.share.title) || '';
+            if (title) this.applyShareTitle(task, title);
+          }).catch(() => {})), Promise.resolve());
+        },
         saveConfig(opts = {}) {
           const silent = !!(opts && opts.silent);
           if (this.runState.running) {
             this.showToast('任务正在运行，等它结束再保存（避免运行结果被覆盖）', 'warning');
             return Promise.resolve(false);
           }
-          // 名称是必填项：有的分享拿不到标题，别让空名字存进去（会建出奇怪目录）
-          const badIndex = (this.formData.tasklist || []).findIndex(t => (t.shareurl || '').trim() && !(t.taskname || '').trim());
-          if (badIndex >= 0) {
-            this.showToast(`第 ${badIndex + 1} 个任务还没有名称，请填一个再保存`, 'error', 6000);
-            const el = document.getElementById('collapse_' + badIndex);
-            if (el && window.$) $('#collapse_' + badIndex).collapse('show');
-            return Promise.resolve(false);
-          }
           if (this.saving) return Promise.resolve(false);
           this.saving = true;
-          return axios.post('/update', this.formData)
+          return this.ensureTaskNames()
+            .then(() => {
+              // 名称是必填项：个别分享拿不到标题，别让空名字存进去（会建出奇怪目录）
+              const badIndex = (this.formData.tasklist || [])
+                .findIndex(t => (t.shareurl || '').trim() && !(t.taskname || '').trim());
+              if (badIndex >= 0) {
+                this.showToast(`第 ${badIndex + 1} 个任务还没取到名称，请手动填一个再保存`, 'error', 6000);
+                if (window.$) $('#collapse_' + badIndex).collapse('show');
+                return false;
+              }
+              return axios.post('/update', this.formData);
+            })
             .then(response => {
+              if (!response) return false;
               if (response.data.success) {
                 this.configModified = false;
                 if (!silent) this.showToast(response.data.message, 'success');
@@ -925,6 +945,13 @@
             if (!task.shareurl) return;
             this.changeShareurl(task, true);
           }, 100);
+        },
+        // 输入/粘贴后短暂防抖再校验：链接长得像分享链接才发请求
+        onShareurlInput(task) {
+          if (this.shareDebounce) clearTimeout(this.shareDebounce);
+          const url = (task.shareurl || '').trim();
+          if (!/pan\.baidu\.com\/(s\/|share\/init)/.test(url) || url.length < 30) return;
+          this.shareDebounce = setTimeout(() => this.changeShareurl(task), 800);
         },
         changeShareurl(task, force = false) {
           if (!task.shareurl)
