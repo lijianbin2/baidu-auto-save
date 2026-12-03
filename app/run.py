@@ -777,16 +777,23 @@ def _fire_cloud_backup(reason=""):
         logging.error(f">>> 触发云端备份失败：{e}")
 
 
-def do_cloud_restore():
-    """从网盘下载最新一份备份并恢复为当前配置。返回 (ok, msg)"""
+def do_cloud_restore(name=None):
+    """从网盘下载备份并恢复为当前配置。name 为空时取最新一份。返回 (ok, msg)"""
     global config_data
     try:
         account = Baidu()
         _, remote_dir, _ = _cloud_backup_conf()
         backs = _cloud_list_backups(account, remote_dir)
         if not backs:
-            return False, "云端还没有备份文件（先点左上角保存，或点备份按钮）"
-        data, err = _cloud_download_json(account, backs[0]["remote"])
+            return False, "云端还没有备份文件（先点保存，或点备份按钮）"
+        target = None
+        if name:
+            target = next((b for b in backs if b["name"] == name), None)
+            if target is None:
+                return False, "选中的备份不在了，请刷新列表重试"
+        else:
+            target = backs[0]
+        data, err = _cloud_download_json(account, target["remote"])
         if data is None:
             return False, err
         if data.get("crontab"):
@@ -817,8 +824,8 @@ def do_cloud_restore():
             config_data = data
         reload_tasks()
         n = len(data.get("tasklist") or [])
-        logging.info(f">>> 已从云端恢复配置（{backs[0]['name']}）：{n} 个任务")
-        return True, f"已恢复 {n} 个任务（{backs[0]['mtime'] or backs[0]['name']}），页面即将刷新"
+        logging.info(f">>> 已从云端恢复配置（{target['name']}）：{n} 个任务")
+        return True, f"已恢复 {n} 个任务（{target['mtime'] or target['name']}），页面即将刷新"
     except Exception as e:
         logging.error(traceback.format_exc())
         return False, f"恢复异常：{e}"
@@ -831,11 +838,16 @@ def cloud_backup_status():
         _, remote_dir, _ = _cloud_backup_conf()
         backs = _cloud_list_backups(account, remote_dir)
         if not backs:
-            return {"exists": False, "dir": remote_dir, "count": 0}
+            return {"exists": False, "dir": remote_dir, "count": 0, "list": []}
+        backups = [
+            {"name": b["name"], "mtime": b["mtime"], "size": b["size"], "latest": i == 0}
+            for i, b in enumerate(backs)
+        ]
         return {"exists": True, "dir": remote_dir, "count": len(backs),
-                "latest": backs[0]["name"], "mtime": backs[0]["mtime"], "size": backs[0]["size"]}
+                "latest": backs[0]["name"], "mtime": backs[0]["mtime"], "size": backs[0]["size"],
+                "list": backups}
     except Exception as e:
-        return {"exists": False, "error": str(e)[:200]}
+        return {"exists": False, "error": str(e)[:200], "list": []}
 
 
 @app.route("/cloud_backup", methods=["POST"])
@@ -849,7 +861,10 @@ def cloud_backup():
     if action == "restore":
         if _run_snapshot().get("running"):
             return jsonify({"success": False, "message": "任务正在运行，等它结束再恢复配置"})
-        ok, msg = do_cloud_restore()
+        name = payload.get("name")
+        if name is not None and not isinstance(name, str):
+            return jsonify({"success": False, "message": "备份文件名格式不正确"}), 400
+        ok, msg = do_cloud_restore(name or None)
         return jsonify({"success": ok, "message": msg})
     if action == "status":
         return jsonify({"success": True, "data": cloud_backup_status()})
