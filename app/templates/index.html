@@ -33,6 +33,16 @@
           <ul class="nav flex-column">
             <h6 class="sidebar-heading px-3 mt-4 mb-1 text-muted">dashboard</h6>
             <li class="nav-item">
+              <a class="nav-link" :class="{ active: activeSection === 'section-config' }" href="javascript:void(0)" @click="scrollToSection('section-config')">
+                <i class="bi bi-gear"></i> 系统配置
+              </a>
+            </li>
+            <li class="nav-item">
+              <a class="nav-link" :class="{ active: activeSection === 'section-tasks' }" href="javascript:void(0)" @click="scrollToSection('section-tasks')">
+                <i class="bi bi-list-ul"></i> 任务列表
+              </a>
+            </li>
+            <li class="nav-item">
               <a class="nav-link" href="/logout">
                 <i class="bi bi-box-arrow-right"></i></i> 退出
               </a>
@@ -56,7 +66,7 @@
       <main class="col-md-9 col-lg-10 ml-sm-auto">
         <form @submit.prevent="saveConfig" @keydown.enter.prevent>
 
-          <div>
+          <div id="section-config">
             <div class="row title">
               <div class="col-8">
                 <h2><i class="bi bi-person-circle"></i> 百度账号</h2>
@@ -187,7 +197,7 @@
 
 
 
-          <div>
+          <div id="section-tasks">
             <div class="row title">
               <div class="col">
                 <h2>任务列表</h2>
@@ -555,6 +565,7 @@
         saving: false,
         syncingBan: false,
         shareDebounce: null,
+        activeSection: 'section-config',
         runState: { running: false, kind: "", task: "", elapsed: 0 },
         checkingUrls: {},
         checkedAt: {},
@@ -615,9 +626,14 @@
         this.runStateTimer = setInterval(() => {
           if (!document.hidden) this.refreshRunState();
         }, 5000);
+        // 侧栏「系统配置 / 任务列表」高亮跟随滚动位置
+        this.onScrollSpy = () => this.updateActiveSection();
+        window.addEventListener('scroll', this.onScrollSpy, { passive: true });
+        this.updateActiveSection();
       },
       beforeDestroy() {
         window.removeEventListener('beforeunload', this.handleBeforeUnload);
+        if (this.onScrollSpy) window.removeEventListener('scroll', this.onScrollSpy);
         if (this.onWindowFocus) window.removeEventListener('focus', this.onWindowFocus);
         if (this.banTimer) clearInterval(this.banTimer);
         if (this.shareDebounce) clearTimeout(this.shareDebounce);
@@ -1235,6 +1251,27 @@
             top: top,
             behavior: "smooth"
           });
+        },
+        // 单页内的锚点跳转：给固定导航栏留出高度
+        sectionTop(id) {
+          const el = document.getElementById(id);
+          if (!el) return null;
+          const nav = document.querySelector('.navbar.sticky-top');
+          const navH = (nav && nav.offsetHeight) || 0;
+          return Math.max(0, el.getBoundingClientRect().top + window.pageYOffset - navH - 8);
+        },
+        scrollToSection(id) {
+          const top = this.sectionTop(id);
+          if (top === null) return;
+          window.scrollTo({ top: top, behavior: "smooth" });
+          this.activeSection = id;
+        },
+        updateActiveSection() {
+          const top = this.sectionTop('section-tasks');
+          if (top === null) return;
+          const nav = document.querySelector('.navbar.sticky-top');
+          const navH = (nav && nav.offsetHeight) || 0;
+          this.activeSection = (window.pageYOffset + navH + 24) >= top ? 'section-tasks' : 'section-config';
         },
         toggleAllWeekdays(task) {
           if (task.runweek.length === 7) {
