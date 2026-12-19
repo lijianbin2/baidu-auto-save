@@ -881,7 +881,6 @@
         },
         // 一步重新授权：退出 + 生成链接 + 自动轮询领取，全程不用回来点按钮
         reauthorize() {
-          if (!confirm("重新授权期间自动转存会暂停。\n点确定后会自动打开百度授权页，请在页面点「同意授权」；完成后页面会自动恢复登录。")) return;
           this.baiduLogin.loading = true;
           axios.post('/bdpan_reauth_url', {})
             .then(response => {
