@@ -512,21 +512,13 @@ def _start_auth_claim():
 
 
 def _auth_url_for_panel(url):
-    """把百度授权链接的回调地址改成面板地址，授权成功后自动跳回本面板。
+    """保留 bdpan 生成的原始回调地址。
 
-    bdpan 靠 state 在服务端领取 token，不依赖浏览器跳到 localhost:8902，
-    所以改回调地址不影响授权领取。
+    百度只接受注册过的 redirect_uri（localhost:8902），改成面板地址会导致
+    「操作失败，请重试」。授权成功后百度停在 authSuccess 页面，用户点浏览器
+    返回即可回到面板，页面会自动确认登录状态。
     """
-    try:
-        parts = urllib.parse.urlsplit(url)
-        query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
-        base = request.host_url.rstrip("/") + "/"
-        query["redirect_uri"] = base
-        return urllib.parse.urlunsplit(
-            (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment)
-        )
-    except Exception:
-        return url
+    return url
 
 
 @app.route("/bdpan_auth_url")

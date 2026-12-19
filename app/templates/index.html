@@ -99,7 +99,7 @@
               <div v-if="baiduLogin.authUrl" class="mt-3">
                 <p>1. 点「去百度授权」打开授权页，完成授权（页面显示“授权成功”即可）：<a href="javascript:void(0)" @click="openBaiduAuth()" class="btn btn-sm btn-outline-primary">去百度授权</a></p>
                 <p v-if="reauthPolling" class="text-success small mb-2">
-                  <span class="spinner-border spinner-border-sm mr-1"></span>正在自动检测授权结果，完成百度页面授权后会自动恢复，无需再点下面的按钮。
+                  <span class="spinner-border spinner-border-sm mr-1"></span>服务端正在自动领取授权；百度页面显示「授权成功」后，点浏览器「返回」回到本页即可。
                 </p>
                 <p class="mb-1">若自动检测没成功，可手动点下面按钮：</p>
                 <button type="button" class="btn btn-success" @click="submitBaiduCode()" :disabled="baiduLogin.loading">
@@ -871,7 +871,7 @@
               if (response.data.success) {
                 this.baiduLogin.authUrl = response.data.auth_url;
                 this.baiduLogin.expiresAt = response.data.expires_at || "";
-                // 当前标签页直接跳到百度，授权成功后由百度跳回面板
+                // 当前标签页直接跳到百度（回调地址是百度限定的 localhost，不能改）
                 sessionStorage.setItem('bas_auth_return', '1');
                 window.location.href = response.data.auth_url;
               } else {
