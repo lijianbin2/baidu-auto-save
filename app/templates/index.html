@@ -97,7 +97,7 @@
                 {{ baiduLogin.authUrl ? "重新获取授权链接" : "登录百度网盘" }}
               </button>
               <div v-if="baiduLogin.authUrl" class="mt-3">
-                <p>1. 点「去百度授权」打开授权页，完成授权（页面显示“授权成功”即可）：<a :href="baiduLogin.authUrl" target="_blank" class="btn btn-sm btn-outline-primary">去百度授权</a></p>
+                <p>1. 点「去百度授权」打开授权页，完成授权（页面显示“授权成功”即可）：<a href="javascript:void(0)" @click="openBaiduAuth()" class="btn btn-sm btn-outline-primary">去百度授权</a></p>
                 <p v-if="reauthPolling" class="text-success small mb-2">
                   <span class="spinner-border spinner-border-sm mr-1"></span>正在自动检测授权结果，完成百度页面授权后会自动恢复，无需再点下面的按钮。
                 </p>
@@ -594,6 +594,7 @@
         baiduLogin: { authUrl: "", expiresAt: "", code: "", loading: false },
         reauthPolling: false,
         reauthPollTimer: null,
+        baiduAuthWindow: null,
         newTask: {
           taskname: "",
           shareurl: "",
@@ -866,7 +867,7 @@
               if (response.data.success) {
                 this.baiduLogin.authUrl = response.data.auth_url;
                 this.baiduLogin.expiresAt = response.data.expires_at || "";
-                window.open(response.data.auth_url, '_blank');
+                this.baiduAuthWindow = window.open(response.data.auth_url, '_blank');
               } else {
                 this.showToast('获取授权链接失败：' + response.data.message, 'error');
               }
@@ -887,7 +888,8 @@
               if (response.data.success) {
                 this.baiduLogin.authUrl = response.data.auth_url;
                 this.baiduLogin.expiresAt = response.data.expires_at || "";
-                if (!window.open(response.data.auth_url, '_blank')) {
+                this.baiduAuthWindow = window.open(response.data.auth_url, '_blank');
+                if (!this.baiduAuthWindow) {
                   this.showToast('浏览器拦截了弹窗，请点下面的「去百度授权」', 'warning');
                 }
                 this.showToast('已退出旧登录，请在百度页面点「同意授权」，完成后会自动恢复', 'success');
@@ -918,12 +920,14 @@
                 if (response.data.success) {
                   this.stopReauthPoll();
                   this.baiduLogin.authUrl = "";
+                  this.closeBaiduAuthWindow();
                   this.showToast('授权成功，已自动恢复登录', 'success');
                   this.fetchAccountInfo();
                   return;
                 }
                 if (tries >= 60) {
                   this.stopReauthPoll();
+                  this.closeBaiduAuthWindow();
                   this.showToast('等待授权超时，请确认已在百度页面点「同意授权」，然后手动点「我已完成授权」', 'warning');
                   return;
                 }
@@ -941,6 +945,19 @@
           };
           this.reauthPollTimer = setTimeout(poll, 4000);
         },
+        // 手动打开授权页也保存引用，授权成功后一起关掉
+        openBaiduAuth() {
+          if (!this.baiduLogin.authUrl) return;
+          this.baiduAuthWindow = window.open(this.baiduLogin.authUrl, '_blank');
+        },
+        closeBaiduAuthWindow() {
+          try {
+            if (this.baiduAuthWindow && !this.baiduAuthWindow.closed) {
+              this.baiduAuthWindow.close();
+            }
+          } catch (e) { /* 跨域窗口可能不允许关闭，忽略 */ }
+          this.baiduAuthWindow = null;
+        },
         stopReauthPoll() {
           this.reauthPolling = false;
           if (this.reauthPollTimer) {
@@ -954,6 +971,7 @@
             .then(response => {
               if (response.data.success) {
                 this.stopReauthPoll();
+                this.closeBaiduAuthWindow();
                 this.showToast('百度网盘登录成功', 'success');
                 this.baiduLogin.authUrl = "";
                 this.fetchAccountInfo();
