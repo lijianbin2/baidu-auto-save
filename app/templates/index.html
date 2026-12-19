@@ -85,6 +85,9 @@
                 <span v-if="accountInfo.expires_at">（{{ accountInfo.expires_at.slice(0, 10) }} 到期）</span>
                 <span v-if="accountInfo.days_left < 7">，到期前请重新授权，否则会停止转存</span>
               </small>
+              <button type="button" class="btn btn-sm btn-outline-primary ml-2" @click="reauthorize()" :disabled="baiduLogin.loading" title="不用先退出，直接生成新授权链接">
+                <span v-if="baiduLogin.loading" class="spinner-border spinner-border-sm mr-1"></span>重新授权
+              </button>
               <button type="button" class="btn btn-sm btn-outline-danger ml-2" @click="baiduLogout()">退出登录</button>
             </div>
             <div v-else>
@@ -866,6 +869,31 @@
             .catch(error => {
               console.error('Error getting auth url:', error);
               this.showToast('获取授权链接失败', 'error');
+              this.baiduLogin.loading = false;
+            });
+        },
+        // 一步重新授权：后端先退出旧登录态再生成新链接，不用手动退出
+        reauthorize() {
+          if (!confirm("重新授权期间自动转存会暂停。\n点确定后会自动打开百度授权页，请在页面点「同意授权」，再回来点「我已完成授权」。")) return;
+          this.baiduLogin.loading = true;
+          axios.post('/bdpan_reauth_url', {})
+            .then(response => {
+              if (response.data.success) {
+                this.baiduLogin.authUrl = response.data.auth_url;
+                this.baiduLogin.expiresAt = response.data.expires_at || "";
+                if (!window.open(response.data.auth_url, '_blank')) {
+                  this.showToast('浏览器拦截了弹窗，请点下面的「去百度授权」', 'warning');
+                }
+                this.showToast('已退出旧登录，请在打开的百度页面点「同意授权」', 'success');
+                this.fetchAccountInfo();
+              } else {
+                this.showToast('获取授权链接失败：' + response.data.message, 'error');
+              }
+              this.baiduLogin.loading = false;
+            })
+            .catch(error => {
+              console.error('Error reauth:', error);
+              this.showToast('重新授权请求失败', 'error');
               this.baiduLogin.loading = false;
             });
         },

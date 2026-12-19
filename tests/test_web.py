@@ -215,6 +215,39 @@ def test_cloud_backup_list_and_restore_by_name():
         assert open(cfg_path, encoding="utf-8").read() == before
 
 
+def test_reauth_url_logs_out_first():
+    R.config_data = {"webui": {"username": "admin", "password": "pw"}}
+    client = R.app.test_client()
+    token = R.get_login_token()
+    calls = []
+
+    class FakeAccount:
+        def verify(self):
+            calls.append("verify")
+            return True
+
+        def logout(self):
+            calls.append("logout")
+
+        def get_auth_url(self):
+            calls.append("auth_url")
+            return {"ok": True, "auth_url": "https://pan.baidu.com/union/oauth/authorize?x=1",
+                    "expires_at": "2027-01-17"}
+
+    with patch.object(R, "Baidu", FakeAccount):
+        resp = client.post(f"/bdpan_reauth_url?token={token}", json={})
+        assert resp.status_code == 200, resp.get_json()
+        data = resp.get_json()
+        assert data["success"] and data["auth_url"].startswith("https://pan.baidu.com/")
+        assert data["expires_at"] == "2027-01-17"
+    assert calls == ["verify", "logout", "auth_url"], calls
+
+    # 未登录的面板用户不能直接调用
+    bad = R.app.test_client()
+    assert bad.post("/bdpan_reauth_url", json={}).status_code == 401 or \
+        not bad.post("/bdpan_reauth_url", json={}).get_json().get("success")
+
+
 def test_manual_timeout_cleans_state():
     with tempfile.TemporaryDirectory() as td:
         script = os.path.join(td, "sleep.py")
@@ -303,6 +336,7 @@ if __name__ == "__main__":
         test_share_browse_skips_regex_preview_unless_requested,
         test_request_validation_update_and_restore,
         test_cloud_backup_list_and_restore_by_name,
+        test_reauth_url_logs_out_first,
         test_manual_timeout_cleans_state,
         test_scheduled_paths_with_spaces_and_timeout,
         test_manual_disconnect_kills_child,

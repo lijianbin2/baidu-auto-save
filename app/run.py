@@ -489,6 +489,26 @@ def bdpan_auth_url():
     return jsonify({"success": True, "auth_url": ret["auth_url"], "expires_at": ret.get("expires_at", "")})
 
 
+@app.route("/bdpan_reauth_url", methods=["POST"])
+def bdpan_reauth_url():
+    """一步重新授权：先退出当前登录态，再生成新的授权链接。
+
+    解决「必须手动点退出登录才能拿到授权链接」的问题。
+    """
+    if not is_login():
+        return jsonify({"success": False, "message": "未登录"})
+    account = Baidu()
+    # 有登录态时先退出（幂等：没登录也不影响，logout 本身会忽略）
+    if account.verify():
+        account.logout()
+    ret = account.get_auth_url()
+    if not ret.get("ok"):
+        return jsonify({"success": False, "message": ret.get("err", "获取授权链接失败")})
+    logging.info(">>> 已生成重新授权链接")
+    return jsonify({"success": True, "auth_url": ret["auth_url"],
+                    "expires_at": ret.get("expires_at", "")})
+
+
 @app.route("/bdpan_login", methods=["POST"])
 def bdpan_login():
     if not is_login():
