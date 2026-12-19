@@ -674,11 +674,14 @@
         $('[data-toggle="tooltip"]').tooltip();
         document.addEventListener('keydown', this.handleKeyDown);
         window.addEventListener('beforeunload', this.handleBeforeUnload);
-        this.onWindowFocus = () => this.syncBanStatus();
+        this.onWindowFocus = () => { this.syncBanStatus(); this.fetchAccountInfo(); };
         window.addEventListener('focus', this.onWindowFocus);
-        // 定时任务跑在后台，定时同步一次失效提醒（只改 shareurl_ban 字段）
+        // 定时任务跑在后台，定时同步失效提醒和登录状态
         this.banTimer = setInterval(() => {
-          if (!document.hidden) this.syncBanStatus();
+          if (!document.hidden) {
+            this.syncBanStatus();
+            this.fetchAccountInfo();
+          }
         }, 60000);
         // 运行状态：5 秒一次，页面能实时看到“正在运行”并禁用按钮
         this.refreshRunState();
