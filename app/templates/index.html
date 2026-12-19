@@ -671,6 +671,7 @@
         this.fetchAccountInfo();
         this.fetchBackupInfo();
         this.checkNewVersion();
+        this.checkAuthReturn();
         $('[data-toggle="tooltip"]').tooltip();
         document.addEventListener('keydown', this.handleKeyDown);
         window.addEventListener('beforeunload', this.handleBeforeUnload);
@@ -870,9 +871,9 @@
               if (response.data.success) {
                 this.baiduLogin.authUrl = response.data.auth_url;
                 this.baiduLogin.expiresAt = response.data.expires_at || "";
-                this.baiduAuthWindow = window.open(response.data.auth_url, '_blank');
-                this.showToast('已打开百度授权页，点「同意授权」后会自动恢复登录', 'success');
-                this.startReauthPoll();
+                // 当前标签页直接跳到百度，授权成功后由百度跳回面板
+                sessionStorage.setItem('bas_auth_return', '1');
+                window.location.href = response.data.auth_url;
               } else {
                 this.showToast('获取授权链接失败：' + response.data.message, 'error');
               }
@@ -884,6 +885,33 @@
               this.baiduLogin.loading = false;
             });
         },
+        // 从百度授权页跳回来后，清理 URL 参数并确认登录状态
+        checkAuthReturn() {
+          const flag = sessionStorage.getItem('bas_auth_return');
+          const params = new URLSearchParams(location.search);
+          const hasCode = params.has('code') || params.has('state') || params.has('authSuccess');
+          if (!flag && !hasCode) return;
+          sessionStorage.removeItem('bas_auth_return');
+          if (hasCode) {
+            params.delete('code'); params.delete('state'); params.delete('authSuccess');
+            history.replaceState(null, '', location.pathname + (params.toString() ? '?' + params.toString() : ''));
+          }
+          // 后端后台线程会自动领取，这里只负责确认并给出提示
+          let tries = 0;
+          const check = () => {
+            axios.get('/account_info').then(response => {
+              const active = response.data && response.data.data && response.data.data.active;
+              if (active) {
+                this.showToast('授权成功，已自动恢复登录', 'success');
+                this.fetchAccountInfo();
+                this.fetchData();
+              } else if (tries++ < 20) {
+                setTimeout(check, 3000);
+              }
+            }).catch(() => { if (tries++ < 20) setTimeout(check, 3000); });
+          };
+          setTimeout(check, 1000);
+        },
         // 一步重新授权：退出 + 生成链接 + 自动轮询领取，全程不用回来点按钮
         reauthorize() {
           this.baiduLogin.loading = true;
@@ -892,13 +920,8 @@
               if (response.data.success) {
                 this.baiduLogin.authUrl = response.data.auth_url;
                 this.baiduLogin.expiresAt = response.data.expires_at || "";
-                this.baiduAuthWindow = window.open(response.data.auth_url, '_blank');
-                if (!this.baiduAuthWindow) {
-                  this.showToast('浏览器拦截了弹窗，请点下面的「去百度授权」', 'warning');
-                }
-                this.showToast('已退出旧登录，请在百度页面点「同意授权」，完成后会自动恢复', 'success');
-                this.fetchAccountInfo();
-                this.startReauthPoll();
+                sessionStorage.setItem('bas_auth_return', '1');
+                window.location.href = response.data.auth_url;
               } else {
                 this.showToast('获取授权链接失败：' + response.data.message, 'error');
               }

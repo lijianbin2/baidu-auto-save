@@ -25,6 +25,7 @@ import logging
 import traceback
 import sys
 import urllib.request
+import urllib.parse
 import os
 import re
 import shutil
@@ -99,6 +100,8 @@ _CONFIG_LOCK = threading.RLock()
 # 当前是否有转存任务在跑（定时/手动共用），用来防并发和给页面显示状态
 _RUN_LOCK = threading.Lock()
 _RUN_STATE = {"running": False, "kind": "", "task": "", "started": 0.0, "generation": 0}
+# 授权中后台领取：页面跳到百度后前端轮询已停止，改由服务端自动领取 token
+_AUTH_CLAIM = {"active": False, "stop": threading.Event(), "thread": None}
 
 
 def _run_start(kind="", task=""):
@@ -478,6 +481,54 @@ def run_status():
     return jsonify({"success": True, "data": _run_snapshot()})
 
 
+def _claim_auth_worker(stop):
+    """后台轮询领取授权结果：用户跳到百度授权页后，本线程持续尝试领取。"""
+    logging.info(">>> 后台授权领取线程启动")
+    for i in range(60):  # 最多 5 分钟
+        if stop.is_set():
+            break
+        time.sleep(5)
+        try:
+            account = Baidu()
+            ret = account.finish_login()
+            if ret.get("ok"):
+                logging.info(f">>> 授权已自动领取：{ret.get('nickname', '')}")
+                return
+        except Exception as e:
+            logging.debug(f"后台领取第 {i + 1} 次未成功：{e}")
+    logging.info(">>> 后台授权领取超时结束")
+
+
+def _start_auth_claim():
+    """启动（或重启）后台领取线程，替换掉旧的"""
+    old = _AUTH_CLAIM.get("thread")
+    if old and old.is_alive():
+        _AUTH_CLAIM["stop"].set()
+    stop = threading.Event()
+    _AUTH_CLAIM.update({"active": True, "stop": stop})
+    t = threading.Thread(target=_claim_auth_worker, args=(stop,), daemon=True)
+    _AUTH_CLAIM["thread"] = t
+    t.start()
+
+
+def _auth_url_for_panel(url):
+    """把百度授权链接的回调地址改成面板地址，授权成功后自动跳回本面板。
+
+    bdpan 靠 state 在服务端领取 token，不依赖浏览器跳到 localhost:8902，
+    所以改回调地址不影响授权领取。
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+        base = request.host_url.rstrip("/") + "/"
+        query["redirect_uri"] = base
+        return urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment)
+        )
+    except Exception:
+        return url
+
+
 @app.route("/bdpan_auth_url")
 def bdpan_auth_url():
     if not is_login():
@@ -486,7 +537,9 @@ def bdpan_auth_url():
     ret = account.get_auth_url()
     if not ret.get("ok"):
         return jsonify({"success": False, "message": ret.get("err", "获取授权链接失败")})
-    return jsonify({"success": True, "auth_url": ret["auth_url"], "expires_at": ret.get("expires_at", "")})
+    _start_auth_claim()
+    return jsonify({"success": True, "auth_url": _auth_url_for_panel(ret["auth_url"]),
+                    "expires_at": ret.get("expires_at", "")})
 
 
 @app.route("/bdpan_reauth_url", methods=["POST"])
@@ -504,8 +557,9 @@ def bdpan_reauth_url():
     ret = account.get_auth_url()
     if not ret.get("ok"):
         return jsonify({"success": False, "message": ret.get("err", "获取授权链接失败")})
+    _start_auth_claim()
     logging.info(">>> 已生成重新授权链接")
-    return jsonify({"success": True, "auth_url": ret["auth_url"],
+    return jsonify({"success": True, "auth_url": _auth_url_for_panel(ret["auth_url"]),
                     "expires_at": ret.get("expires_at", "")})
 
 

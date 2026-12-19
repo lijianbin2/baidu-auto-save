@@ -215,6 +215,39 @@ def test_cloud_backup_list_and_restore_by_name():
         assert open(cfg_path, encoding="utf-8").read() == before
 
 
+def test_auth_url_rewrites_redirect_to_panel():
+    R.config_data = {"webui": {"username": "admin", "password": "pw"}}
+    client = R.app.test_client()
+    token = R.get_login_token()
+
+    class FakeAccount:
+        def get_auth_url(self):
+            return {"ok": True,
+                    "auth_url": "https://pan.baidu.com/union/oauth/authorize?"
+                                "client_id=x&key=y&redirect_uri=http%3A%2F%2Flocalhost%3A8902%2Fbaidu%2Foauth"
+                                "&response_type=cli&state=xpancli%3Aabc",
+                    "expires_at": "2027-01-17"}
+
+        def verify(self):
+            return True
+
+        def logout(self):
+            pass
+
+    with patch.object(R, "Baidu", FakeAccount), patch.object(R, "_start_auth_claim"):
+        resp = client.get(f"/bdpan_auth_url?token={token}")
+        assert resp.status_code == 200
+        url = resp.get_json()["auth_url"]
+        assert "redirect_uri=http%3A%2F%2Flocalhost%3A8902" not in url, url
+        assert "redirect_uri=" in url and "state=xpancli%3Aabc" in url
+        # 回调应指向当前面板 host（测试客户端为 localhost），不再是 bdpan 的 8902
+        assert "redirect_uri=http%3A%2F%2Flocalhost%2F" in url, url
+
+        resp2 = client.post(f"/bdpan_reauth_url?token={token}", json={})
+        assert resp2.get_json()["success"]
+        assert "localhost%3A8902" not in resp2.get_json()["auth_url"]
+
+
 def test_reauth_url_logs_out_first():
     R.config_data = {"webui": {"username": "admin", "password": "pw"}}
     client = R.app.test_client()
@@ -336,6 +369,7 @@ if __name__ == "__main__":
         test_share_browse_skips_regex_preview_unless_requested,
         test_request_validation_update_and_restore,
         test_cloud_backup_list_and_restore_by_name,
+        test_auth_url_rewrites_redirect_to_panel,
         test_reauth_url_logs_out_first,
         test_manual_timeout_cleans_state,
         test_scheduled_paths_with_spaces_and_timeout,
