@@ -871,6 +871,8 @@
                 this.baiduLogin.authUrl = response.data.auth_url;
                 this.baiduLogin.expiresAt = response.data.expires_at || "";
                 this.baiduAuthWindow = window.open(response.data.auth_url, '_blank');
+                this.showToast('已打开百度授权页，点「同意授权」后会自动恢复登录', 'success');
+                this.startReauthPoll();
               } else {
                 this.showToast('获取授权链接失败：' + response.data.message, 'error');
               }
