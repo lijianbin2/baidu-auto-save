@@ -98,7 +98,10 @@
               </button>
               <div v-if="baiduLogin.authUrl" class="mt-3">
                 <p>1. 点「去百度授权」打开授权页，完成授权（页面显示“授权成功”即可）：<a :href="baiduLogin.authUrl" target="_blank" class="btn btn-sm btn-outline-primary">去百度授权</a></p>
-                <p class="mb-1">2. 回到本页，点下面按钮刷新登录状态：</p>
+                <p v-if="reauthPolling" class="text-success small mb-2">
+                  <span class="spinner-border spinner-border-sm mr-1"></span>正在自动检测授权结果，完成百度页面授权后会自动恢复，无需再点下面的按钮。
+                </p>
+                <p class="mb-1">若自动检测没成功，可手动点下面按钮：</p>
                 <button type="button" class="btn btn-success" @click="submitBaiduCode()" :disabled="baiduLogin.loading">
                   <span v-if="baiduLogin.loading" class="spinner-border spinner-border-sm mr-1"></span>我已完成授权
                 </button>
@@ -589,6 +592,8 @@
         toasts: [],
         accountInfo: {},
         baiduLogin: { authUrl: "", expiresAt: "", code: "", loading: false },
+        reauthPolling: false,
+        reauthPollTimer: null,
         newTask: {
           taskname: "",
           shareurl: "",
@@ -691,6 +696,7 @@
         if (this.banTimer) clearInterval(this.banTimer);
         if (this.shareDebounce) clearTimeout(this.shareDebounce);
         if (this.runStateTimer) clearInterval(this.runStateTimer);
+        this.stopReauthPoll();
       },
       methods: {
         checkNewVersion() {
@@ -872,9 +878,9 @@
               this.baiduLogin.loading = false;
             });
         },
-        // 一步重新授权：后端先退出旧登录态再生成新链接，不用手动退出
+        // 一步重新授权：退出 + 生成链接 + 自动轮询领取，全程不用回来点按钮
         reauthorize() {
-          if (!confirm("重新授权期间自动转存会暂停。\n点确定后会自动打开百度授权页，请在页面点「同意授权」，再回来点「我已完成授权」。")) return;
+          if (!confirm("重新授权期间自动转存会暂停。\n点确定后会自动打开百度授权页，请在页面点「同意授权」；完成后页面会自动恢复登录。")) return;
           this.baiduLogin.loading = true;
           axios.post('/bdpan_reauth_url', {})
             .then(response => {
@@ -884,8 +890,9 @@
                 if (!window.open(response.data.auth_url, '_blank')) {
                   this.showToast('浏览器拦截了弹窗，请点下面的「去百度授权」', 'warning');
                 }
-                this.showToast('已退出旧登录，请在打开的百度页面点「同意授权」', 'success');
+                this.showToast('已退出旧登录，请在百度页面点「同意授权」，完成后会自动恢复', 'success');
                 this.fetchAccountInfo();
+                this.startReauthPoll();
               } else {
                 this.showToast('获取授权链接失败：' + response.data.message, 'error');
               }
@@ -897,11 +904,56 @@
               this.baiduLogin.loading = false;
             });
         },
+        // 后台自动检测授权结果，最多等 5 分钟；成功就自动恢复，不用手动点
+        startReauthPoll() {
+          this.stopReauthPoll();
+          this.reauthPolling = true;
+          let tries = 0;
+          const poll = () => {
+            if (!this.reauthPolling) return;
+            tries++;
+            axios.post('/bdpan_login', {})
+              .then(response => {
+                if (!this.reauthPolling) return;
+                if (response.data.success) {
+                  this.stopReauthPoll();
+                  this.baiduLogin.authUrl = "";
+                  this.showToast('授权成功，已自动恢复登录', 'success');
+                  this.fetchAccountInfo();
+                  return;
+                }
+                if (tries >= 60) {
+                  this.stopReauthPoll();
+                  this.showToast('等待授权超时，请确认已在百度页面点「同意授权」，然后手动点「我已完成授权」', 'warning');
+                  return;
+                }
+                this.reauthPollTimer = setTimeout(poll, 5000);
+              })
+              .catch(() => {
+                if (!this.reauthPolling) return;
+                if (tries >= 60) {
+                  this.stopReauthPoll();
+                  this.showToast('自动检测失败，请手动点「我已完成授权」', 'warning');
+                } else {
+                  this.reauthPollTimer = setTimeout(poll, 5000);
+                }
+              });
+          };
+          this.reauthPollTimer = setTimeout(poll, 4000);
+        },
+        stopReauthPoll() {
+          this.reauthPolling = false;
+          if (this.reauthPollTimer) {
+            clearTimeout(this.reauthPollTimer);
+            this.reauthPollTimer = null;
+          }
+        },
         submitBaiduCode() {
           this.baiduLogin.loading = true;
           axios.post('/bdpan_login', {})
             .then(response => {
               if (response.data.success) {
+                this.stopReauthPoll();
                 this.showToast('百度网盘登录成功', 'success');
                 this.baiduLogin.authUrl = "";
                 this.fetchAccountInfo();
